@@ -1,6 +1,6 @@
 # omni-guard
 
-**A drop-in trust guard for AI tool calls.** Wrap the tools your agent already has — with one line — and get deny-by-default risk classification, a fixed-order policy, hard red lines, a bounded dry-run preview, human approval bound to the exact parameters, and a masked, hash-chained audit log.
+**A drop-in trust guard for AI tool calls.** Wrap the tools your agent already has — with one line — and get conservative risk classification (unknown actions are high-risk/irreversible and need approval), a fixed-order policy, hard red lines, a bounded dry-run preview, human approval bound to the exact parameters, and a masked, hash-chained audit log.
 
 - **Zero runtime dependencies** · TypeScript source · Apache-2.0
 - **Runs natively on Node ≥ 22.18 / 24** (built-in TypeScript type stripping) — no build step, no bundler, no `node_modules`
@@ -379,7 +379,7 @@ Error codes, reason keys and status values are enumerated in [`SPEC.md` §13](SP
 ## Positioning: a patch for existing agent stacks
 
 - **Not an agent framework or runtime.** There is no model client, no MCP server, no transport, no UI and no rewrite of your tool loop. It is one layer between "the model proposed a tool call" and "my handler runs".
-- **Compared with writing it yourself.** The pieces here — deny-by-default catalog, fixed-order policy, TOCTOU-bound approvals, masking before write, hash-chained audit, adapters, tests — are the kind of thing each product re-implements slightly differently. Reading and adapting this is faster than rebuilding it, and the spec/format are small enough to audit.
+- **Compared with writing it yourself.** The pieces here — conservative action catalog, fixed-order policy, TOCTOU-bound approvals, masking before write, hash-chained audit, adapters, tests — are the kind of thing each product re-implements slightly differently. Reading and adapting this is faster than rebuilding it, and the spec/format are small enough to audit.
 - **Compared with general-purpose policy engines** (OPA/Rego, Cedar, and similar authorization systems): those are broader, more expressive policy languages for many resource types and distributed enforcement. omni-guard is deliberately much smaller and opinionated for LLM tool calls, with approval state, previews and audit included and no policy language to learn. If you need rich policy-as-code or organization-wide authorization, use a policy engine alongside (or instead of) this.
 - **Compared with sandboxes and OS isolation.** Complementary, not a substitute. This is in-process policy; a sandbox contains what a compromised process can do. Use both for untrusted code.
 - **Compared with governance/observability platforms.** Those centralize identity, evidence storage and alerting across an organization. omni-guard leaves persistence, identity, authentic approver UI, and external anchoring to you, and stays embeddable in a single product.
@@ -424,7 +424,7 @@ Notable differences from the `omni-trust` kernel (so nobody assumes identical be
 - red lines are extended: credential-named keys with values count as credential egress, `paths` arrays are checked, execute-type actions are checked for dangerous command text, payment matching is by id segment, the egress-disabled rule blocks `send` and unknown actions, and audit-tamper also covers `guard.` / `trust.` prefixes;
 - audit events carry `type`/`result` and approval fields, plus approval/execution lifecycle events and a masked `note`; refused `approve`/`deny` calls and e-stop toggles are not written to the chain.
 
-Siblings: **[Omni](https://github.com/jiangyilun666/omni)** — self-hosted trustworthy digital employees; **[omni-trust](https://github.com/jiangyilun666/omni-trust)** — the policy/approval/audit/SSRF/vault kernel; **[omni-connector-contract](https://github.com/jiangyilun666/omni-connector-contract)** — connector protocol, manifests and approval-fingerprint primitives; **[omni-model-sign](https://github.com/jiangyilun666/omni-model-sign)** — provenance signatures for local model files.
+Siblings: **[Omni](https://github.com/jiangyilun666/omni)** — self-hosted trustworthy digital employees; **[omni-trust](https://github.com/jiangyilun666/omni-trust)** — the policy/approval/audit/SSRF/vault kernel; **[omni-connector-contract](https://github.com/jiangyilun666/omni-connector-contract)** — connector protocol, manifests and approval-fingerprint primitives; **[omni-model-sign](https://github.com/jiangyilun666/omni-model-sign)** — provenance signatures for local model files; **[omni-receipt](https://github.com/jiangyilun666/omni-receipt)** — portable, dual-signed Agent Action Receipts.
 
 ## Tests
 

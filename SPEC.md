@@ -43,7 +43,7 @@ destructive even locally.
   `GuardConfigError` with code `CATALOG_INVALID`; malformed definitions throw
   `ACTION_INVALID`. The catalog exposes `size`, `ids`, `has(id)`, `find(id)`
   (declared definition or `undefined`) and `get(id)`.
-- For an **unknown** action, `get(id)` returns the deny-by-default definition
+- For an **unknown** action, `get(id)` returns the conservative high-risk / irreversible definition
   with the requested `id` and its derived `service`:
   `{ type: 'execute', riskLevel: 'high', reversibility: 'irreversible',
   egress: true, destructive: true, labelKey: 'action.unknown' }`.
