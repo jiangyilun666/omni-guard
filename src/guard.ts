@@ -1,0 +1,681 @@
+/**
+ * createGuard — the drop-in trust guard.
+ *
+ * One object owns: the action catalog, the policy configuration, the e-stop
+ * flag, the approval requests (with their frozen parameter snapshots) and the
+ * append-only audit chain. Nothing here is persisted or sent anywhere; the
+ * host decides where approvals live (in memory, by default) and where the
+ * audit chain is stored (by reading `guard.audit()`).
+ *
+ * Approval state machine (SPEC.md §10):
+ *
+ *   pending ──approve──▶ approved ──execute──▶ consumed
+ *      │
+ *      └──deny──▶ denied
+ *
+ * Expiry is derived from the injectable clock, not stored as a status:
+ * `approve`, `deny` and `execute` refuse an expired request with APPR_EXPIRED.
+ */
+import { appendGuardEvent, verifyGuardAudit, type GuardAuditInput } from './audit.ts';
+import { defineCatalog, EXAMPLE_CATALOG } from './catalog.ts';
+import { GuardConfigError, GuardError } from './errors.ts';
+import { fingerprint } from './hash.ts';
+import { redactSecretShapes } from './mask.ts';
+import { authorize, normalizeParams, type PolicyContext } from './policy.ts';
+import { buildPreview, DEFAULT_PREVIEW_MAX_CHARS, pickResource } from './preview.ts';
+import type {
+  ActionPreview,
+  ApprovalDecider,
+  ApprovalRequiredOutcome,
+  ApprovalStatus,
+  ApprovalUpdate,
+  ApprovalView,
+  CallOutcome,
+  Decision,
+  Guard,
+  GuardAuditEvent,
+  GuardContext,
+  GuardOptions,
+  GuardParams,
+  ResolvedOutcome,
+  ToolHandler,
+} from './types.ts';
+
+/** Default approval lifetime: five minutes. */
+export const DEFAULT_APPROVAL_TTL_MS = 5 * 60 * 1000;
+
+interface ApprovalRecord {
+  approvalId: string;
+  action: string;
+  status: ApprovalStatus;
+  verdict: 'confirm' | 'approve';
+  fingerprint: string;
+  /** Frozen, normalized parameter snapshot the approval is bound to. */
+  params: GuardParams;
+  preview: ActionPreview;
+  createdAt: number;
+  expiresAt: number;
+  decision: Decision;
+  approver?: string;
+  decidedAt?: number;
+  consumedAt?: number;
+  denyReason?: string;
+}
+
+type EventInput = Omit<GuardAuditInput, 'actor' | 'agent' | 'requestId' | 'ts'>;
+
+interface RunOptions {
+  actor: string;
+  requestId?: string;
+  approvalId?: string;
+  approver?: string;
+  fingerprint?: string;
+}
+
+function cloneParams(params: GuardParams): GuardParams {
+  return normalizeParams(params);
+}
+
+/** Copies handed to callers: nothing returned to the host shares state with an approval record. */
+function clonePreview(preview: ActionPreview): ActionPreview {
+  return {
+    ...preview,
+    params: JSON.parse(JSON.stringify(preview.params)) as Record<string, unknown>,
+    notes: [...preview.notes],
+  };
+}
+
+function cloneDecision(decision: Decision): Decision {
+  const copy: Decision = { ...decision, reasonKeys: [...decision.reasonKeys] };
+  if (decision.redline !== undefined) copy.redline = { ...decision.redline };
+  return copy;
+}
+
+/** Bounded, secret-shape-redacted text from a thrown value (for the returned outcome only). */
+function boundedMessage(error: unknown): string {
+  let text: string;
+  if (error instanceof Error) text = error.message || error.name || 'Error';
+  else if (typeof error === 'string') text = error;
+  else {
+    try {
+      text = JSON.stringify(error) ?? String(error);
+    } catch {
+      text = String(error);
+    }
+  }
+  const cleaned = redactSecretShapes(text);
+  return cleaned.length > 200 ? `${cleaned.slice(0, 199)}…` : cleaned;
+}
+
+function cleanApprover(approver: unknown): string {
+  if (typeof approver !== 'string') return '';
+  const trimmed = approver.trim();
+  return trimmed === '' ? '' : redactSecretShapes(trimmed).slice(0, 80);
+}
+
+/**
+ * Create a trust guard. See `GuardOptions` for the configuration and
+ * `Guard` for the returned API. Invalid configuration (negative TTL, an
+ * unreadable audit seed, malformed actions) throws `GuardConfigError`.
+ */
+export function createGuard(options: GuardOptions = {}): Guard {
+  const catalog =
+    options.catalog ?? (options.actions !== undefined ? defineCatalog(options.actions) : EXAMPLE_CATALOG);
+  const agentId = typeof options.agent === 'string' ? options.agent : options.agent?.id;
+  const rawPermissions =
+    options.permissions ??
+    (typeof options.agent === 'object' && options.agent !== null ? options.agent.permissions : undefined);
+  const permissions = rawPermissions !== undefined ? [...rawPermissions] : undefined;
+  const connectedServices =
+    options.connectedServices !== undefined ? [...options.connectedServices] : undefined;
+  let egressEnabled: boolean | Readonly<Record<string, boolean>> | undefined;
+  if (options.egressEnabled === undefined || typeof options.egressEnabled === 'boolean') {
+    egressEnabled = options.egressEnabled;
+  } else if (
+    typeof options.egressEnabled === 'object' &&
+    options.egressEnabled !== null &&
+    !Array.isArray(options.egressEnabled)
+  ) {
+    egressEnabled = { ...options.egressEnabled };
+  } else {
+    throw new GuardConfigError(
+      'GUARD_CONFIG_INVALID',
+      'omni-guard: egressEnabled must be a boolean or a record of service to boolean',
+    );
+  }
+  const allowedRoots = [...(options.allowedRoots ?? [])];
+  const rules = [...(options.rules ?? [])];
+
+  const approvalTtlMs = options.approvalTtlMs ?? DEFAULT_APPROVAL_TTL_MS;
+  if (typeof approvalTtlMs !== 'number' || !Number.isFinite(approvalTtlMs) || approvalTtlMs <= 0) {
+    throw new GuardConfigError('GUARD_CONFIG_INVALID', 'omni-guard: approvalTtlMs must be a positive finite number');
+  }
+  const previewMaxChars = options.previewMaxChars ?? DEFAULT_PREVIEW_MAX_CHARS;
+  if (typeof previewMaxChars !== 'number' || !Number.isFinite(previewMaxChars)) {
+    throw new GuardConfigError('GUARD_CONFIG_INVALID', 'omni-guard: previewMaxChars must be a finite number');
+  }
+
+  const seed = options.audit ?? [];
+  const seedVerdict = verifyGuardAudit(seed);
+  if (!seedVerdict.ok) {
+    throw new GuardConfigError(
+      'AUDIT_CHAIN_INVALID',
+      `omni-guard: audit seed chain is not valid (${seedVerdict.reason} at seq ${seedVerdict.brokenAtSeq})`,
+      [seedVerdict.reason ?? 'invalid'],
+    );
+  }
+  const chain: GuardAuditEvent[] = [...seed];
+
+  const clock = options.now ?? Date.now;
+  const defaultActor = options.actor ?? agentId ?? 'host';
+  const agentLabel = agentId ?? 'unknown';
+  let eStop = options.eStop === true;
+  const approvals = new Map<string, ApprovalRecord>();
+  let fallbackIdCounter = 0;
+
+  const time = (): number => {
+    const value = clock();
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      throw new GuardError('GUARD_CLOCK_INVALID', 'omni-guard: now() must return a finite epoch-millisecond number');
+    }
+    return value;
+  };
+
+  const actorOf = (context?: GuardContext): string => {
+    const actor = context?.actor;
+    return typeof actor === 'string' && actor.trim() !== '' ? actor.trim().slice(0, 80) : defaultActor;
+  };
+
+  const requestIdOf = (context?: GuardContext): string | undefined => {
+    const requestId = context?.requestId;
+    return typeof requestId === 'string' && requestId !== '' ? requestId.slice(0, 80) : undefined;
+  };
+
+  const policyContext = (now: number): PolicyContext => ({
+    catalog,
+    eStop,
+    agentId,
+    permissions,
+    connectedServices,
+    egressEnabled,
+    allowedRoots,
+    rules,
+    now,
+  });
+
+  const writeEvent = (actor: string, requestId: string | undefined, input: EventInput): GuardAuditEvent => {
+    const event = appendGuardEvent(chain, { ...input, actor, agent: agentLabel, requestId, ts: time() });
+    chain.push(event);
+    return event;
+  };
+
+  const viewOf = (request: ApprovalRecord): ApprovalView => {
+    const view: ApprovalView = {
+      approvalId: request.approvalId,
+      action: request.action,
+      status: request.status,
+      verdict: request.verdict,
+      fingerprint: request.fingerprint,
+      preview: clonePreview(request.preview),
+      createdAt: request.createdAt,
+      expiresAt: request.expiresAt,
+    };
+    if (request.approver !== undefined) view.approver = request.approver;
+    if (request.decidedAt !== undefined) view.decidedAt = request.decidedAt;
+    if (request.consumedAt !== undefined) view.consumedAt = request.consumedAt;
+    if (request.denyReason !== undefined) view.denyReason = request.denyReason;
+    return view;
+  };
+
+  const newApprovalId = (now: number): string => {
+    const cryptoObj = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
+    if (cryptoObj && typeof cryptoObj.randomUUID === 'function') return `apr-${cryptoObj.randomUUID()}`;
+    fallbackIdCounter += 1;
+    return `apr-${now.toString(36)}-${fallbackIdCounter.toString(36)}`;
+  };
+
+  const evaluate = (actionId: string, params?: unknown, _context?: GuardContext): Decision =>
+    authorize(actionId, params, policyContext(time()));
+
+  const preview = (actionId: string, params?: unknown): ActionPreview =>
+    buildPreview(catalog, typeof actionId === 'string' ? actionId : '', params, previewMaxChars);
+
+  const requestApproval = (
+    action: string,
+    params: GuardParams,
+    decision: Decision,
+    context?: GuardContext,
+  ): ApprovalRequiredOutcome => {
+    const now = time();
+    const snapshot = cloneParams(params);
+    const fp = fingerprint(snapshot);
+    const approvalId = newApprovalId(now);
+    const verdict = decision.verdict as 'confirm' | 'approve';
+    const request: ApprovalRecord = {
+      approvalId,
+      action,
+      status: 'pending',
+      verdict,
+      fingerprint: fp,
+      params: snapshot,
+      preview: buildPreview(catalog, action, snapshot, previewMaxChars),
+      createdAt: now,
+      expiresAt: now + approvalTtlMs,
+      decision,
+    };
+    approvals.set(approvalId, request);
+    writeEvent(actorOf(context), requestIdOf(context), {
+      type: 'approval_requested',
+      action,
+      service: decision.service,
+      resource: request.preview.resource,
+      params: snapshot,
+      riskLevel: decision.riskLevel,
+      verdict,
+      result: 'pending',
+      reasonKeys: decision.reasonKeys,
+      approvalId,
+      fingerprint: fp,
+    });
+    return {
+      status: verdict === 'approve' ? 'approval_required' : 'confirmation_required',
+      action,
+      approvalId,
+      fingerprint: fp,
+      preview: clonePreview(request.preview),
+      expiresAt: request.expiresAt,
+      decision: cloneDecision(decision),
+      reasonKeys: [...decision.reasonKeys],
+    };
+  };
+
+  const runHandler = async <T>(
+    action: string,
+    params: GuardParams,
+    handler: ToolHandler<T>,
+    decision: Decision,
+    verdict: 'allow' | 'confirm' | 'approve',
+    run: RunOptions,
+  ): Promise<ResolvedOutcome<T>> => {
+    const resource = pickResource(params, action);
+    try {
+      // The handler gets its own copy: mutating it cannot change the snapshot or the audit.
+      const result = await handler(cloneParams(params));
+      writeEvent(run.actor, run.requestId, {
+        type: 'executed',
+        action,
+        service: decision.service,
+        resource,
+        params,
+        riskLevel: decision.riskLevel,
+        verdict,
+        result: 'success',
+        reasonKeys: decision.reasonKeys,
+        approvalId: run.approvalId,
+        approver: run.approver,
+        fingerprint: run.fingerprint,
+      });
+      return {
+        status: 'success',
+        action,
+        verdict,
+        result,
+        decision: cloneDecision(decision),
+        ...(run.approvalId !== undefined ? { approvalId: run.approvalId } : {}),
+        ...(run.approver !== undefined ? { approver: run.approver } : {}),
+      };
+    } catch (error) {
+      writeEvent(run.actor, run.requestId, {
+        type: 'executed',
+        action,
+        service: decision.service,
+        resource,
+        params,
+        riskLevel: decision.riskLevel,
+        verdict,
+        result: 'failure',
+        reasonKeys: decision.reasonKeys,
+        errorCode: 'HANDLER_ERROR',
+        approvalId: run.approvalId,
+        approver: run.approver,
+        fingerprint: run.fingerprint,
+      });
+      return {
+        status: 'failure',
+        action,
+        errorCode: 'HANDLER_ERROR',
+        message: boundedMessage(error),
+        decision: cloneDecision(decision),
+        ...(run.approvalId !== undefined ? { approvalId: run.approvalId } : {}),
+      };
+    }
+  };
+
+  const call = async <T = unknown>(
+    actionId: string,
+    rawParams: unknown,
+    handler: ToolHandler<T>,
+    context?: GuardContext,
+  ): Promise<CallOutcome<T>> => {
+    if (typeof handler !== 'function') throw new TypeError('omni-guard: handler must be a function');
+    const action = typeof actionId === 'string' ? actionId : '';
+    const actor = actorOf(context);
+    const requestId = requestIdOf(context);
+    const now = time();
+    const decision = authorize(action, rawParams, policyContext(now));
+
+    let params: GuardParams | undefined;
+    try {
+      params = normalizeParams(rawParams);
+    } catch {
+      params = undefined;
+    }
+
+    if (decision.verdict === 'block') {
+      const errorCode = decision.errorCode ?? 'GUARD_BLOCKED';
+      writeEvent(actor, requestId, {
+        type: 'blocked',
+        action,
+        service: decision.service,
+        resource: params ? pickResource(params, action) : pickResource({}, action),
+        params: params ?? {},
+        riskLevel: decision.riskLevel,
+        verdict: 'block',
+        result: 'blocked',
+        reasonKeys: decision.reasonKeys,
+        errorCode,
+      });
+      return {
+        status: 'blocked',
+        action,
+        errorCode,
+        reasonKeys: [...decision.reasonKeys],
+        decision: cloneDecision(decision),
+        ...(decision.redline !== undefined ? { redline: { ...decision.redline } } : {}),
+      };
+    }
+    if (!params) {
+      // Defense in depth: a non-block verdict implies the parameters normalized.
+      writeEvent(actor, requestId, {
+        type: 'blocked',
+        action,
+        service: decision.service,
+        resource: action,
+        params: {},
+        riskLevel: decision.riskLevel,
+        verdict: 'block',
+        result: 'blocked',
+        reasonKeys: ['reason.invalidParams'],
+        errorCode: 'GUARD_INVALID_PARAMS',
+      });
+      return { status: 'blocked', action, errorCode: 'GUARD_INVALID_PARAMS', reasonKeys: ['reason.invalidParams'], decision: cloneDecision(decision) };
+    }
+
+    if (decision.verdict === 'allow') {
+      return runHandler(action, params, handler, decision, 'allow', { actor, requestId });
+    }
+    return requestApproval(action, params, decision, context);
+  };
+
+  const approve = (approvalId: string, approver: string): ApprovalUpdate => {
+    const request = approvals.get(approvalId);
+    if (!request) return { ok: false, approvalId, errorCode: 'APPR_NOT_FOUND' };
+    const name = cleanApprover(approver);
+    if (!name) return { ok: false, approvalId, errorCode: 'GUARD_APPROVER_INVALID' };
+    if (request.status !== 'pending') return { ok: false, approvalId, errorCode: 'APPR_ALREADY_DECIDED' };
+    const now = time();
+    if (now >= request.expiresAt) return { ok: false, approvalId, errorCode: 'APPR_EXPIRED' };
+    request.status = 'approved';
+    request.approver = name;
+    request.decidedAt = now;
+    writeEvent(name, undefined, {
+      type: 'approval_approved',
+      action: request.action,
+      service: request.decision.service,
+      resource: request.preview.resource,
+      params: request.params,
+      riskLevel: request.decision.riskLevel,
+      verdict: request.verdict,
+      result: 'approved',
+      reasonKeys: request.decision.reasonKeys,
+      approvalId,
+      approver: name,
+      fingerprint: request.fingerprint,
+    });
+    return { ok: true, approval: viewOf(request) };
+  };
+
+  const deny = (approvalId: string, approver: string, reason?: string): ApprovalUpdate => {
+    const request = approvals.get(approvalId);
+    if (!request) return { ok: false, approvalId, errorCode: 'APPR_NOT_FOUND' };
+    const name = cleanApprover(approver);
+    if (!name) return { ok: false, approvalId, errorCode: 'GUARD_APPROVER_INVALID' };
+    if (request.status !== 'pending') return { ok: false, approvalId, errorCode: 'APPR_ALREADY_DECIDED' };
+    const now = time();
+    if (now >= request.expiresAt) return { ok: false, approvalId, errorCode: 'APPR_EXPIRED' };
+    request.status = 'denied';
+    request.approver = name;
+    request.decidedAt = now;
+    if (typeof reason === 'string' && reason.trim() !== '') {
+      request.denyReason = redactSecretShapes(reason.trim()).slice(0, 200);
+    }
+    writeEvent(name, undefined, {
+      type: 'approval_denied',
+      action: request.action,
+      service: request.decision.service,
+      resource: request.preview.resource,
+      params: request.params,
+      riskLevel: request.decision.riskLevel,
+      verdict: request.verdict,
+      result: 'denied',
+      reasonKeys: request.decision.reasonKeys,
+      approvalId,
+      approver: name,
+      fingerprint: request.fingerprint,
+      ...(request.denyReason !== undefined ? { note: request.denyReason } : {}),
+    });
+    return { ok: true, approval: viewOf(request) };
+  };
+
+  const getApproval = (approvalId: string): ApprovalView | undefined => {
+    const request = approvals.get(approvalId);
+    return request ? viewOf(request) : undefined;
+  };
+
+  const execute = async <T = unknown>(
+    approvalId: string,
+    handler: ToolHandler<T>,
+    params?: unknown,
+    context?: GuardContext,
+  ): Promise<ResolvedOutcome<T>> => {
+    if (typeof handler !== 'function') throw new TypeError('omni-guard: handler must be a function');
+    const now = time();
+    const actor = actorOf(context);
+    const requestId = requestIdOf(context);
+    const request = approvals.get(approvalId);
+
+    const refuse = (
+      errorCode: string,
+      reasonKeys: string[],
+      extra: { params?: GuardParams; decision?: Decision; service?: string; resource?: string } = {},
+    ): ResolvedOutcome<T> => {
+      const action = request?.action ?? 'unknown';
+      const decision = extra.decision ?? request?.decision;
+      writeEvent(actor, requestId, {
+        type: 'blocked',
+        action,
+        service: extra.service ?? decision?.service ?? 'unknown',
+        resource: extra.resource ?? (request ? request.preview.resource : action),
+        params: extra.params ?? request?.params ?? {},
+        riskLevel: decision?.riskLevel ?? 'high',
+        verdict: 'block',
+        result: 'blocked',
+        reasonKeys,
+        errorCode,
+        approvalId,
+        ...(request?.approver !== undefined ? { approver: request.approver } : {}),
+        ...(request?.fingerprint !== undefined ? { fingerprint: request.fingerprint } : {}),
+      });
+      return {
+        status: 'blocked',
+        action,
+        errorCode,
+        reasonKeys: [...reasonKeys],
+        ...(decision !== undefined ? { decision: cloneDecision(decision) } : {}),
+        ...(decision?.redline !== undefined ? { redline: { ...decision.redline } } : {}),
+        approvalId,
+      };
+    };
+
+    if (eStop) {
+      // Re-evaluate so the outcome carries a real block decision (verdict 'block', error ESTOP_ACTIVE).
+      const stoppedDecision = request ? authorize(request.action, request.params, policyContext(now)) : undefined;
+      return refuse(
+        'ESTOP_ACTIVE',
+        ['reason.estopActive'],
+        stoppedDecision !== undefined ? { decision: stoppedDecision } : { service: 'unknown', resource: 'unknown' },
+      );
+    }
+    if (!request) return refuse('APPR_NOT_FOUND', ['reason.approvalNotFound'], { service: 'unknown', resource: 'unknown' });
+    if (request.status === 'pending') return refuse('APPR_NOT_APPROVED', ['reason.approvalPending']);
+    if (request.status === 'denied') return refuse('APPR_DENIED', ['reason.approvalDenied']);
+    if (request.status === 'consumed') return refuse('APPR_ALREADY_USED', ['reason.approvalConsumed']);
+    if (now >= request.expiresAt) return refuse('APPR_EXPIRED', ['reason.approvalExpired']);
+
+    let effective: GuardParams;
+    if (params !== undefined) {
+      try {
+        effective = normalizeParams(params);
+      } catch {
+        // Malformed parameters can never match the approved fingerprint.
+        return refuse('GUARD_INVALID_PARAMS', ['reason.invalidParams'], { params: {} });
+      }
+      if (fingerprint(effective) !== request.fingerprint) {
+        // TOCTOU guard: the approved parameters and the supplied ones differ. Nothing runs.
+        return refuse('APPR_PARAMS_CHANGED', ['reason.approvalParamsChanged'], { params: effective });
+      }
+    } else {
+      effective = cloneParams(request.params);
+    }
+
+    // Re-evaluate policy at execution time: e-stop, red lines, egress, connection,
+    // permission and time-based rules may all have changed since approval.
+    const decision = authorize(request.action, effective, policyContext(now));
+    if (decision.verdict === 'block') {
+      return refuse(decision.errorCode ?? 'GUARD_BLOCKED', decision.reasonKeys, { params: effective, decision });
+    }
+
+    // Single use: consume before the handler runs, so a re-entrant or replayed
+    // execute of the same id is refused even while the handler is still pending.
+    request.status = 'consumed';
+    request.consumedAt = now;
+    return runHandler(request.action, effective, handler, request.decision, request.verdict, {
+      actor,
+      requestId,
+      approvalId: request.approvalId,
+      approver: request.approver,
+      fingerprint: request.fingerprint,
+    });
+  };
+
+  const callWithApproval = async <T = unknown>(
+    actionId: string,
+    rawParams: unknown,
+    handler: ToolHandler<T>,
+    approver: string | ApprovalDecider,
+    context?: GuardContext,
+  ): Promise<ResolvedOutcome<T>> => {
+    if (typeof handler !== 'function') throw new TypeError('omni-guard: handler must be a function');
+    const first = await call<T>(actionId, rawParams, handler, context);
+    // Exhaustive positive narrowing: everything except an approval request is final.
+    if (first.status === 'success' || first.status === 'failure' || first.status === 'blocked') return first;
+    // Here `first` is an ApprovalRequiredOutcome; the request was already recorded by `call`.
+
+    let approverId: string;
+    let decide: ((request: ApprovalView) => boolean | Promise<boolean>) | undefined;
+    if (typeof approver === 'string') {
+      approverId = approver;
+    } else if (approver && typeof approver === 'object' && typeof approver.approver === 'string') {
+      approverId = approver.approver;
+      decide = typeof approver.decide === 'function' ? approver.decide : undefined;
+    } else {
+      return {
+        status: 'blocked',
+        action: first.action,
+        errorCode: 'GUARD_APPROVER_INVALID',
+        reasonKeys: ['reason.invalidApprover'],
+        decision: first.decision,
+        approvalId: first.approvalId,
+      };
+    }
+
+    const pendingView = getApproval(first.approvalId);
+    if (!pendingView) {
+      return {
+        status: 'blocked',
+        action: first.action,
+        errorCode: 'APPR_NOT_FOUND',
+        reasonKeys: ['reason.approvalNotFound'],
+        decision: first.decision,
+        approvalId: first.approvalId,
+      };
+    }
+
+    let approved = true;
+    if (decide) {
+      try {
+        approved = (await decide(pendingView)) === true;
+      } catch {
+        approved = false; // a broken approver callback fails closed
+      }
+    }
+
+    if (!approved) {
+      const update = deny(first.approvalId, approverId, 'declined by approver');
+      return {
+        status: 'blocked',
+        action: first.action,
+        errorCode: update.ok ? 'APPR_DENIED' : update.errorCode,
+        reasonKeys: ['reason.approvalDenied'],
+        decision: first.decision,
+        approvalId: first.approvalId,
+      };
+    }
+
+    const update = approve(first.approvalId, approverId);
+    if (!update.ok) {
+      return {
+        status: 'blocked',
+        action: first.action,
+        errorCode: update.errorCode,
+        reasonKeys: ['reason.approvalRefused'],
+        decision: first.decision,
+        approvalId: first.approvalId,
+      };
+    }
+    return execute<T>(first.approvalId, handler, undefined, context);
+  };
+
+  const setEStop = (active: boolean): void => {
+    if (typeof active !== 'boolean') throw new TypeError('omni-guard: setEStop expects a boolean');
+    eStop = active;
+  };
+
+  return {
+    catalog,
+    get eStop() {
+      return eStop;
+    },
+    evaluate,
+    preview,
+    call,
+    approve,
+    deny,
+    getApproval,
+    execute,
+    callWithApproval,
+    setEStop,
+    audit: () => chain.slice(),
+    verifyAudit: () => verifyGuardAudit(chain),
+  };
+}

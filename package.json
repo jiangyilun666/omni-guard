@@ -1,0 +1,46 @@
+{
+  "name": "omni-guard",
+  "version": "0.1.0",
+  "description": "Drop-in trust guard for AI tool calls: deny-by-default action catalog, fixed-order policy, red lines, bounded dry-run preview, approval bound to the exact parameter fingerprint, and a masked hash-chained audit. Zero dependencies, TypeScript, runs natively on Node 24. Extracted/adapted from Omni.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "SPEC.md",
+    "README.md",
+    "SECURITY.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": [
+    "ai-agents",
+    "tool-calling",
+    "guardrails",
+    "policy-engine",
+    "human-in-the-loop",
+    "approval",
+    "toctou",
+    "audit-log",
+    "tamper-evident",
+    "security",
+    "typescript",
+    "zero-dependencies",
+    "omni"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jiangyilun666/omni-guard.git"
+  },
+  "bugs": {
+    "url": "https://github.com/jiangyilun666/omni-guard/issues"
+  },
+  "homepage": "https://github.com/jiangyilun666/omni-guard#readme"
+}

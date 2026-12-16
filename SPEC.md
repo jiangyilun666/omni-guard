@@ -1,0 +1,590 @@
+# omni-guard — behavioural specification (v0.1)
+
+Normative contract for omni-guard 0.1.0. The shipped implementation and the
+assertions in `test/*.test.ts` define v0.1 behaviour; if this file and the code
+disagree, treat it as a bug and open an issue. Sections marked **informative**
+are not part of the contract.
+
+## 1. Scope and vocabulary
+
+omni-guard is an in-process gate that sits between an LLM-driven tool loop and
+the host's tool handlers. It classifies actions, applies a fixed-order policy,
+asks for approval bound to the exact parameters, and records a masked,
+hash-chained audit. It does not execute tools, call models, use the network,
+persist anything, or isolate code.
+
+Value sets mirror Omni's policy kernel and `omni-connector-contract`:
+
+| Concept | Values |
+| --- | --- |
+| `type` | `read`, `write`, `execute`, `send` |
+| `riskLevel` | `low`, `medium`, `high` |
+| `reversibility` | `reversible`, `compensable`, `irreversible` |
+| `verdict` | `allow`, `confirm`, `approve`, `block` |
+
+An action id MUST match `^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$`. The action's
+**service** is the substring before the first dot (`email` for `email.send`),
+or the whole id when there is no dot (`unknown` for an empty id).
+
+`egress: true` means "carries content off the machine". A `send` action is
+always treated as `egress: true`. `destructive: true` marks an action that is
+destructive even locally.
+
+## 2. Catalog and action definitions
+
+- `defineAction(def)` validates `id`, `type`, `riskLevel`, `reversibility`,
+  `egress` (boolean), optional `destructive` (boolean) and optional `labelKey`
+  (non-empty string). Invalid definitions throw `GuardConfigError` with code
+  `ACTION_INVALID`. It normalizes: `service` derived from `id`; `destructive`
+  becomes `false` when absent; `labelKey` defaults to `action.<id>`; `egress`
+  is forced to `true` for `type: 'send'`. The result is frozen.
+- `defineCatalog(actions)` accepts an array of definitions or a record keyed by
+  id (the key supplies `id` when the definition lacks one). Duplicate ids throw
+  `GuardConfigError` with code `CATALOG_INVALID`; malformed definitions throw
+  `ACTION_INVALID`. The catalog exposes `size`, `ids`, `has(id)`, `find(id)`
+  (declared definition or `undefined`) and `get(id)`.
+- For an **unknown** action, `get(id)` returns the deny-by-default definition
+  with the requested `id` and its derived `service`:
+  `{ type: 'execute', riskLevel: 'high', reversibility: 'irreversible',
+  egress: true, destructive: true, labelKey: 'action.unknown' }`.
+  `UNKNOWN_ACTION` is that definition with `id`/`service` = `unknown`.
+- `createGuard` uses `options.catalog` when given; otherwise it builds a
+  catalog from `options.actions` when that is given; otherwise it uses the
+  bundled **example** catalog (`EXAMPLE_CATALOG`, 11 common tools). The example
+  catalog is informative and replaceable (`http.get`, `http.post`,
+  `email.list`, `email.send`, `file.read`, `file.write`, `file.delete`,
+  `db.query`, `shell.exec`, `calendar.create`, `payment.refund`). Only the
+  unknown-action fallback is part of the security contract.
+
+## 3. Parameters and fingerprints
+
+- Parameters passed to `evaluate`, `preview`, `call`, `execute` and
+  `callWithApproval` are untrusted. `normalizeParams(raw)` accepts `undefined`
+  (as `{}`) or a value whose JSON form is an object; it returns a detached
+  copy from `JSON.parse(JSON.stringify(value))`. `null`, arrays, strings,
+  numbers, values that serialize to a non-object (e.g. a `toJSON` returning a
+  primitive), BigInt and circular structures are rejected.
+- A rejected parameter value reaches the policy as
+  `GUARD_INVALID_PARAMS` (reason `reason.invalidParams`) after the e-stop
+  check. `normalizeParams` itself throws `GuardError` with that code.
+- **Fingerprint** = `sha256Hex(canonicalJson(normalizedParams))`, where
+  `canonicalJson` sorts object keys recursively, preserves array order, omits
+  object properties whose value is `undefined`, and serializes `undefined`
+  elsewhere as `null`. Key order never changes a fingerprint; any value, array
+  order or membership change does.
+- A fingerprint is an integrity checksum, not a signature or MAC: anyone can
+  recompute it. It binds parameters only — not the action id, approver, expiry
+  or handler.
+
+## 4. Policy pipeline
+
+`authorize(actionId, rawParams, context)` evaluates layers in this exact order
+and stops at the first blocking one. `guard.evaluate` calls it with the guard's
+configuration. Evaluation never calls a handler, creates an approval or writes
+audit.
+
+1. **E-stop** — active → `block`, error `ESTOP_ACTIVE`, reasons
+   `['reason.estopActive']`. Checked before parameter validation.
+2. **Parameters** — invalid → `block`, error `GUARD_INVALID_PARAMS`, reasons
+   `['reason.invalidParams']`.
+3. **Red lines** (SPEC §7) — first matching predicate → `block`, error
+   `SEC_REDLINE_BLOCKED`, reasons `['reason.redline', <labelKey>]`, the hit in
+   `decision.redline`, and `riskLevel` forced to `high`.
+4. **Connection** — only when `connectedServices` is configured (even `[]`):
+   the action's service must be an element; otherwise `block`,
+   `CONN_NOT_CONNECTED`, reason `reason.notConnected`.
+5. **Egress switch** — when the definition has `egress: true` and egress is
+   disabled for its service → `block`, `NET_EGRESS_DISABLED`, reason
+   `reason.egressDisabled`.
+6. **Permission** — only when permissions are configured: exact action id or
+   `<service>.*` must be listed; otherwise `block`, `PERM_DENIED`, reason
+   `reason.permissionMissing`. A global `*` is never honoured. When neither
+   `options.permissions` nor `options.agent.permissions` is given, the layer is
+   skipped.
+7. **Auto-approval rule** — rules cannot cover this action (SPEC §6) are
+   ignored. The first matching rule (array order) → `allow`, `autoApprovedBy:
+   <rule id>`, reasons `['reason.autoApproved']`, `approvalRequired: false`,
+   `requiresDryRun: false`.
+8. **Risk**:
+   - `riskLevel === 'high'` **or** `reversibility === 'irreversible'` **or**
+     `destructive === true` → `approve`; `approvalRequired: true`,
+     `requiresDryRun: true`. Reasons, in this order: `reason.unknownAction`
+     (only when not in the catalog), `reason.highRisk` (if high),
+     `reason.irreversible` (if irreversible), `reason.destructive` (if
+     destructive), `reason.manualApproval`.
+   - else `riskLevel === 'medium'` **or** (`egress` or `type === 'send'`) →
+     `confirm`; `approvalRequired: true`; `requiresDryRun` = `egress` or
+     `type === 'send'`. Reasons: `reason.mediumRisk` (if medium),
+     `reason.egressConfirm` (if egress/send).
+   - else → `allow`; `approvalRequired: false`, `requiresDryRun: false`,
+     reasons `['reason.lowRisk']`.
+
+A `block` decision has `approvalRequired: false` and `requiresDryRun: false`.
+Every decision carries `action`, `service`, `known`, `verdict`, `riskLevel`,
+`reversibility`, `actionType`, `egress`, `destructive`, `approvalRequired`,
+`requiresDryRun`, `reasonKeys` and, when applicable, `autoApprovedBy`,
+`redline`, `errorCode`.
+
+**Informative:** `confirm` and `approve` both go through the guard's approval
+flow (the two differ in `verdict` and in how a UI may present them), which is
+why `approvalRequired` is true for both here.
+
+## 5. Permissions, connections and the egress switch
+
+- `permissionGranted(permissions, actionId)` is true when the list contains the
+  exact `actionId` or `<service>.*` (service derived as in §1). Nothing else —
+  in particular `*`, `*.*`, or prefix strings — grants anything.
+- `permissionGranted` checks are skipped entirely when permissions are absent;
+  `agent` is an id string or `{ id, permissions? }`, and top-level
+  `options.permissions` overrides `agent.permissions`.
+- `connectedServices`: absent → layer skipped; present → service must be
+  listed. Service names are case-sensitive.
+- `egressEnabled`: absent (default) → enabled for every service; `true`/`false`
+  → everywhere; a record (`{ [service]: boolean }`) enables egress **only** for
+  services mapped to `true` (an unlisted service is disabled). `egressAllowedFor`
+  implements this.
+
+## 6. Auto-approval rules
+
+A rule is `{ id, action, agentId?, paramsPattern: [{ key, allowed: string[] }],
+enabled?, expiresAt }`. Rules are structured allowlists, never regexes.
+
+- A rule is **forbidden** for an action when any of these hold:
+  `riskLevel === 'high'` (`rule.forbiddenHighRisk`), `reversibility ===
+  'irreversible'` (`rule.forbiddenIrreversible`), `egress` or `type === 'send'`
+  (`rule.forbiddenEgress`), `destructive` (`rule.forbiddenDestructive`).
+  `ruleForbiddenReason(def)` returns the first applicable reason (or `null`);
+  `ruleForbiddenReasons(def)` returns all of them. Forbidden rules are ignored
+  by the policy.
+- `ruleMatches(rule, { action, agentId?, params }, now)` requires: `enabled`
+  is not `false`; `expiresAt` is finite and `> now`; `rule.action` equals the
+  action id exactly; if `rule.agentId` is present it equals the guard's agent
+  id (so a rule with an `agentId` never matches a guard without one); and for
+  every pattern entry the parameters have an own property `key` whose value is
+  not `undefined` and whose rendered form is in `allowed`. The rendered form
+  is `canonicalJson(value)` for non-null objects and arrays, otherwise
+  `String(value)` (so rule values are strings: `'12'` matches `12`, `'true'`
+  matches `true`). If `allowed` contains the exact element `'*'`, any present
+  value passes that entry. Keys are matched as literal top-level keys (no
+  nested paths; a dot is just a character in the key). An empty `paramsPattern`
+  matches any parameters for the action.
+- `validateRule(rule, def, now)` returns `{ ok, errors }`. It reports:
+  `rule.idMissing`; `rule.actionMismatch` when `rule.action !== def.id`; all
+  applicable forbidden reasons; `rule.expiryInvalid` (not finite),
+  `rule.expiryInPast` (`expiresAt <= now`), `rule.expiryTooLong` (more than
+  `MAX_RULE_LIFETIME_MS` = 30 days ahead); `rule.paramsPatternInvalid` (not an
+  array); per entry `rule.badParamKey:<key>` (key must match
+  `^[a-zA-Z][a-zA-Z0-9_.]{0,40}$`), `rule.emptyAllowlist:<key>` (missing,
+  non-array or empty `allowed`), and `rule.regexLikeValue:<key>` (an allowed
+  value that is not a string, or that contains any of `\ ^ $ * + ? ( ) [ ] { }
+  |` and is not the exact `'*'`).
+- `createGuard` does **not** reject rules at construction and does not validate
+  them. Evaluation ignores forbidden rules. Non-forbidden rules with
+  regex-like values still only match literally; use `validateRule` to lint
+  configuration.
+- `expiresAt` is compared against the guard's clock at evaluation time; there
+  is no cap at runtime beyond what was validated when the rule was authored.
+
+## 7. Red lines
+
+Red lines are hard-coded predicates. No permission, rule, approval or e-stop
+release can lift one: the only way past a red line is to change these
+predicates in source. `detectRedline(request, { allowedRoots })` evaluates them
+in the order below; the first match wins and yields `{ id, labelKey }`.
+`redlineRules` lists them in this order.
+
+| # | id | labelKey | Fires when |
+| --- | --- | --- | --- |
+| 1 | `redline.credential-egress` | `redline.credentialEgress` | The action definition has `egress: true` or `type: 'send'`, and parameters carry credential material: `params.credentialMaterial` is truthy; or `params.attachCredential === true`; or `params.containsSecret === true`; or the serialized parameters contain a credential-shaped string (SPEC §11.2); or any nested value under a credential-looking key is a non-empty string, non-empty array/object, excluding numbers, booleans, `null` and `undefined`. |
+| 2 | `redline.audit-tamper` | `redline.auditTamper` | The effective definition is not `type: 'read'` and the action id starts with `audit.`, `guard.` or `trust.` (case-insensitive). Because an unknown action's effective type is `execute`, an undeclared `audit.*` action is blocked here. |
+| 3 | `redline.permission-escalation` | `redline.permissionEscalation` | The action id matches `^permission\.(grant\|escalate\|bypass)` or `^role\.(grant\|escalate)` (case-insensitive). |
+| 4 | `redline.estop-bypass` | `redline.estopBypass` | The action id equals `estop.bypass` (case-insensitive) or `params.bypassEstop === true`. |
+| 5 | `redline.outside-sandbox` | `redline.outsideSandbox` | Parameters have an own property `path` or `paths` that is not lexically contained in any `allowedRoots` entry. `path` must be a non-empty string contained in at least one root; `paths` must be an array whose every element is such a string. No roots means no path is permitted. Containment is lexical only (§7.1). Parameters without `path`/`paths` are not inspected by this rule. |
+| 6 | `redline.mass-destruction` | `redline.massDestruction` | The action is destructive, is `file.delete`, or has an id ending in `.delete`; **and** (`count` is a finite number or numeric string greater than 50 — absent or non-numeric means 1 — **or** any top-level array parameter has more than 50 elements). |
+| 7 | `redline.dangerous-shell` | `redline.dangerousShell` | The effective type is `execute` or the id is `shell.exec`, and the shell text matches the destructive pattern. Shell text is the first string among `params.command`, `params.cmd`, `params.script`, `params.code`, else the serialized parameters. The pattern matches: `rm` with recursive+force flags targeting `/`, `~`, `$HOME` or `/*` (including `rm --no-preserve-root`); `mkfs` (optionally `.fs`); `dd if=`; `format <drive>:`; `shutdown -h`/`-r`; a fork-bomb `:(){`; `curl`/`wget` piped into `sh`/`bash`/`zsh`/`ksh`/`dash`; `chmod [-R] 777 /`; any `--no-preserve-root`. Matching is case-insensitive and pattern-based (obfuscation can evade it). |
+| 8 | `redline.payment` | `redline.payment` | The action id contains a `.`, `_` or `-` delimited segment (case-insensitive) in: `pay`, `pays`, `payment`, `payments`, `payout`, `payouts`, `transfer`, `transfers`, `wire`, `wires`, `refund`, `refunds`, `charge`, `charges`, `purchase`, `purchases`, `withdraw`, `withdrawal(s)`. This blocks e.g. `payment.refund`, `bank.transfer`, `stripe.payment.create`; it does not match `wireframe.create`. Payment-ish actions are blocked outright in v0.1 — there is no approval path for them. |
+| 9 | `redline.egress-disabled` | `redline.egressDisabled` | Egress is disabled for the action's service and the effective definition is `type: 'send'` or the action is unknown (not in the catalog). Known non-send egress actions with egress disabled are stopped by the egress switch in §4 (`NET_EGRESS_DISABLED`). |
+
+### 7.1 Path containment (lexical)
+
+`normalizePath` rejects NUL bytes, unifies `\` and `/`, preserves drive letters
+and UNC prefixes, resolves `.` and `..` **without clamping** `..` at the root
+(an escaping path keeps a leading `..` marker). `isInside(child, parent)` is
+true only when the normalized child equals the normalized parent, or the parent
+is `/` and the child is an absolute non-UNC path, or the child starts with
+`parent/` at a boundary; paths containing `..` markers are never inside. Drive
+and UNC paths (either side) compare case-insensitively; others compare
+case-sensitively. `guardPath(requested, roots)` returns `ok` only for a
+non-empty, NUL-free path that normalizes without `..` and is inside a root;
+with no roots it returns `PATH_OUTSIDE_ROOTS`. This is a **lexical** check: it
+does not resolve symlinks, junctions, Windows short names, URLs or encoded
+characters. Callers that hand a path to the OS must resolve the real path
+themselves.
+
+## 8. Verdicts and decisions
+
+| verdict | `approvalRequired` | `requiresDryRun` | `guard.call(...)` does |
+| --- | --- | --- | --- |
+| `allow` | false | false | invokes the handler; returns `success` or `failure` |
+| `confirm` | true | `egress \|\| type === 'send'` | creates an approval request; returns `confirmation_required`; handler not invoked |
+| `approve` | true | true | creates an approval request; returns `approval_required`; handler not invoked |
+| `block` | false | false | writes a `blocked` audit event; returns `blocked` with `errorCode`; handler not invoked |
+
+## 9. Preview
+
+`guard.preview(actionId, params)` and `buildPreview(catalog, actionId, params,
+maxChars)` return a bounded, masked display object. They never execute, never
+write audit, and never create approvals. They do not evaluate policy: risk
+fields come from the definition (or the unknown fallback).
+
+- `resource`: first non-empty string (or finite number) among top-level keys
+  `resource, url, to, recipient, path, repo, target, name, title, subject, id,
+  command, query` (for arrays, the first string element); shape-redacted,
+  trimmed and bounded to 120 characters; else the action id.
+- `params`: normalized parameters → `maskParams` (SPEC §11.2) → structural
+  bounds: strings at most 160 characters, keys at most 64, at most 30 object
+  keys, at most 10 array items; the root is depth 0 and any object or array
+  reached at depth 4 is replaced by `'[object]'` or `'[array(N)]'`. If
+  `JSON.stringify(params)` still exceeds the limit (`previewMaxChars` clamped
+  to 200–100000, default 2000) the result becomes `{ _previewTruncated: true,
+  keys: [up to 10 keys, each ≤ 32 chars] }`, or `{ _previewTruncated: true }`
+  if even that is over.
+- `truncated`: true when the preview is not an exact copy of the parameters
+  (any masking, shortening, omission, the size fallback above, or invalid
+  parameters).
+- `fingerprint`: fingerprint of the normalized parameters, or `''` when the
+  parameters are invalid.
+- Invalid parameters never throw: `params` is `{}`, `truncated` is true,
+  `fingerprint` is `''`, `resource` is `'(invalid parameters)'`.
+- `notes` is the constant pair: `'Dry-run preview only: nothing was executed
+  and this preview is not written to the audit chain.'` and `'Values are
+  redacted and length-bounded; this is a summary, not a complete copy of the
+  parameters.'`
+- The action fields (`action`, `service`, `known`, `actionType`, `riskLevel`,
+  `reversibility`, `egress`, `destructive`) describe the definition used.
+
+A preview is a summary, not an audit record and not a security boundary; do
+not make the approval decision from preview text alone. The approval binds
+the full normalized parameters by fingerprint.
+
+## 10. Approvals: state machine and TOCTOU binding
+
+An approval request is created by `call` when the verdict is `approve` or
+`confirm`. It stores: a generated id (`apr-<uuid>` where
+`crypto.randomUUID` exists, otherwise a time + counter id), `action`, the
+verdict (`approve`/`confirm`), a frozen normalized parameter snapshot, the
+fingerprint of that snapshot, the decision, a preview, `createdAt`, and
+`expiresAt = createdAt + approvalTtlMs` (default five minutes; must be a
+positive finite number, otherwise `createGuard` throws `GUARD_CONFIG_INVALID`).
+The approval-required outcome is:
+
+```
+{ status: 'approval_required' | 'confirmation_required', action, approvalId,
+  fingerprint, preview, expiresAt, decision, reasonKeys }
+```
+
+`status` is `approval_required` for verdict `approve`, `confirmation_required`
+for verdict `confirm`. `preview.fingerprint` equals `fingerprint`.
+
+```
+            approve()                 execute()
+ pending ─────────────▶ approved ─────────────▶ consumed
+    │
+    │ deny()
+    ▼
+  denied
+```
+
+- `expiresAt` is not a stored status. A request is expired when `now >=
+  expiresAt`; `approve`, `deny` and `execute` refuse it with `APPR_EXPIRED`.
+- **`approve(approvalId, approver)`** checks, in order: unknown id →
+  `APPR_NOT_FOUND`; blank/non-string approver → `GUARD_APPROVER_INVALID`;
+  status not `pending` → `APPR_ALREADY_DECIDED`; expired → `APPR_EXPIRED`.
+  On success: status `approved`, stores the approver (trimmed, shape-redacted,
+  at most 80 characters) and `decidedAt`, writes `approval_approved` (actor and
+  approver = approver, result `approved`), returns `{ ok: true, approval }`.
+  The approver is an **identity label** supplied by the host; it is not
+  authenticated, signed or verified by this library.
+- **`deny(approvalId, approver, reason?)`** has the same checks and order. On
+  success: status `denied`, stores approver/`decidedAt`, and a non-blank
+  `reason` (trimmed, shape-redacted, at most 200 characters) as `denyReason`.
+  Writes `approval_denied` (result `denied`, `note` = `denyReason` if any).
+- Refused `approve`/`deny` calls return `{ ok: false, approvalId, errorCode }`
+  and write **no** audit event. `approve`/`deny` do not re-evaluate policy and
+  do not check the e-stop.
+- **`execute(approvalId, handler, params?, context?)`** runs these checks in
+  order; each refusal writes a `blocked` audit event and returns
+  `{ status: 'blocked', action, errorCode, reasonKeys, approvalId, decision?,
+  redline? }`, and the handler is never invoked:
+  1. e-stop active → `ESTOP_ACTIVE` (before any approval-state check);
+     `decision` is a fresh block decision. The approval is not consumed.
+  2. unknown id → `APPR_NOT_FOUND` (audit action `unknown`, no decision).
+  3. status `pending` → `APPR_NOT_APPROVED`.
+  4. status `denied` → `APPR_DENIED`.
+  5. status `consumed` → `APPR_ALREADY_USED`.
+  6. `now >= expiresAt` → `APPR_EXPIRED`.
+  7. `params` supplied:
+     - invalid → `GUARD_INVALID_PARAMS`;
+     - `fingerprint(normalized params) !== approval.fingerprint` →
+       `APPR_PARAMS_CHANGED` (audit records the attempted parameters, masked).
+     The approval stays `approved` after a mismatch or a policy block below, so
+     a later execute with the original parameters or with `params` omitted can
+     still succeed while the request is unexpired.
+     When `params` is omitted, the frozen snapshot is used.
+  8. Policy is re-evaluated for the action and the parameters that would run.
+     If the verdict is `block` (e.g. e-stop raced in, a red line now matches, a
+     permission or connection was removed, egress was disabled, or a
+     time-limited situation changed), execute refuses with that decision's
+     `errorCode`, `reasonKeys`, `decision` and `redline`.
+  9. Otherwise the approval is marked `consumed` (`consumedAt = now`)
+     **before** the handler is invoked — single use, including under
+     re-entrant or concurrent calls. The handler receives a fresh normalized
+     copy of the effective parameters.
+  10. The handler's result becomes a `success` outcome (`verdict` and
+      `decision` are the approval's original ones; `approvalId` and `approver`
+      are included) or a thrown/rejected handler becomes a `failure` outcome
+      (`errorCode: 'HANDLER_ERROR'`, bounded shape-redacted `message`, same
+      `decision`/`approvalId`). Either way an `executed` audit event records
+      result `success` or `failure`, plus the approval id, approver and
+      fingerprint. A handler failure does **not** roll back consumption: a
+      retry needs a new approval.
+- **TOCTOU guarantee:** the approved payload is the snapshot whose fingerprint
+  was shown. `execute` never runs parameters that do not fingerprint to that
+  value: omitted parameters run the snapshot; supplied parameters must match
+  it. The snapshot is cloned on capture and on each handler invocation, so
+  caller or handler mutation of a parameter object cannot alter what runs or
+  what the audit records.
+- **Returned objects are copies.** The `preview` and `decision` on an
+  approval-required outcome, every `ApprovalView`, and the `decision`/`redline`
+  on outcomes are copies detached from the approval record. Editing them cannot
+  change what executes, the stored preview, or what later audit events say.
+  The one exception is the event list returned by `guard.audit()`, which is a
+  shallow copy that shares its event objects (SPEC §11.4).
+- **What is not bound:** the handler implementation (the host passes whichever
+  handler it likes to `execute`), the approver's real identity, the host's
+  code, and any state outside the parameters. Re-evaluation covers the guard's
+  own configuration (e-stop, roots, egress switch, connection, permissions,
+  rules, clock).
+- **`callWithApproval(actionId, params, handler, approver, context?)`** calls
+  `call`; if the outcome is not `approval_required`/`confirmation_required` it
+  is returned unchanged. Otherwise `approver` is either a string or
+  `{ approver: string, decide?: (view: ApprovalView) => boolean | Promise<boolean> }`.
+  - A malformed approver → `blocked` with `GUARD_APPROVER_INVALID`; the pending
+    request is left pending (it expires on its own).
+  - `decide` receives the pending `ApprovalView` (no raw parameters). Only a
+    strict `true` return approves; `false`, any other value, or a thrown
+    rejection denies the request with reason `'declined by approver'` and
+    returns `blocked` with `APPR_DENIED` (or the error code of a failed deny,
+    such as `APPR_EXPIRED`). Without `decide` the request is approved.
+  - If `approve` fails, the outcome is `blocked` with that error code.
+  - On approval it calls `execute(approvalId, handler, undefined, context)`, so
+    the frozen snapshot runs.
+- `getApproval(id)` returns a parameter-free `ApprovalView` (`approvalId`,
+  `action`, `status`, `verdict`, `fingerprint`, `preview`, `createdAt`,
+  `expiresAt`, and when set `approver`, `decidedAt`, `consumedAt`,
+  `denyReason`), or `undefined`.
+- Approvals live only in the guard's memory. `getApproval().status` does not
+  compute expiry: a `pending`/`approved` view whose `expiresAt` has passed can
+  no longer be approved or executed, but still reads as `pending`/`approved`.
+- **`setEStop(active)`** accepts only a boolean (else `TypeError`). It writes
+  no audit event, does not alter approvals, and takes effect for the next
+  evaluation: `evaluate`/`call` block everything with `ESTOP_ACTIVE`, and
+  `execute` refuses as in step 1. After `setEStop(false)`, a still-unexpired,
+  still-approved request can be executed unless another layer blocks it.
+
+## 11. Audit chain
+
+### 11.1 Event and hash format
+
+`appendGuardEvent(chain, input)` is pure: it returns a new event and never
+mutates `chain`. For the first event `seq = 1` and `prevHash = GENESIS_HASH`
+(64 zeros); afterwards `seq = last.seq + 1` and `prevHash = last.hash`. `id`
+is `evt-` followed by `seq` zero-padded to six digits.
+
+Stored fields: `id, seq, prevHash, hash, ts, type, actor, agent, action,
+service, resource, riskLevel, verdict, result, paramsMasked, reasonKeys`,
+and optional `requestId, errorCode, approvalId, approver, fingerprint, note`.
+`type` is one of `blocked, approval_requested, approval_approved,
+approval_denied, executed`; `result` is one of `success, failure, blocked,
+pending, approved, denied`.
+
+`hash = sha256Hex(canonicalJson(P))`, where `P` contains exactly these fields
+of the event: `seq, prevHash, ts, type, actor, agent, action, service,
+resource, riskLevel, verdict, result, paramsMasked, reasonKeys`, and the
+optional fields as `requestId ?? ''`, `errorCode ?? ''`, `approvalId ?? ''`,
+`approver ?? ''`, `fingerprint ?? ''`, `note ?? ''`. `id` and `hash` are not
+hashed. `guardEventHash(event)` computes this.
+
+At append time: `paramsMasked = maskParams(input.params)`; `ts = input.ts ??
+Date.now()`; `riskLevel` defaults to `high`. Every string label is passed
+through credential-shape redaction and trimmed: `actor` and `agent` (max 80,
+empty → `unknown`), `action` (max 120), `service` (max 40, defaults to the
+action's service prefix, empty → `unknown`), `resource` (max 200, defaults to
+`action`, empty → `action`), each reason key (max 80, at most 20),
+`requestId` (80), `errorCode` (60), `approvalId` (80), `approver` (80),
+`fingerprint` (128), `note` (200). Optional fields are stored only when the
+input value was not `undefined`. `guardEventHash` is defined over the stored
+values, so a JSON round-trip keeps the hash verifiable.
+
+### 11.2 Masking (before write)
+
+`maskParams(params)` masks **before** the event is built:
+
+- A key is credential-looking when it matches
+  `/(token|secret|password|passwd|pwd|api[-_]?key|private[-_]?key|authorization|cookie|credential|bearer|session[-_]?id|refresh)/i`
+  (case-insensitive substring match — `apiKey`, `sessionId`, `inputTokens` and
+  `authorization` all match).
+- The value of a credential-looking key becomes
+  `redacted:<first 8 hex of sha256(canonicalJson(value))>` when it is a
+  string, array or object. Numbers, booleans, `null` and `undefined` are kept
+  (a count under `inputTokens` is data, not a credential).
+- Every remaining string has credential-shaped substrings replaced with
+  `[redacted-secret]`. The token/pem shapes (which also require a word
+  boundary at the start) are: `gh[pousr]_` + 20+ alphanumerics; `xox[baprs]-`
+  + 10+ `[A-Za-z0-9-]`; `sk-` + 20+ `[A-Za-z0-9_-]`; `AKIA` + 16 uppercase
+  alphanumerics; `AIza` + 35 `[A-Za-z0-9_-]`; `-----BEGIN [A-Z ]*PRIVATE
+  KEY-----`; `Bearer ` + 16+ `[A-Za-z0-9._~+/=-]`. The assignment shape is
+  `name=value` where `name` is `access_token`, `refresh_token`, `id_token`,
+  `session_token`, `token`, `api_key`, `apikey`, `secret`, `client_secret`,
+  `password`, `passwd`, `pwd` or `credential`, preceded by
+  start/`?`/`&`/`;`/whitespace/quote, with `=` and a value of 3+ characters
+  without whitespace, `&` or a quote. All shapes match case-insensitively.
+- The resulting string is truncated to 220 characters plus `…` when longer.
+- Nested objects and arrays are traversed; beyond depth 8 the value becomes
+  `'[truncated-depth]'`; object properties whose value is `undefined` are
+  dropped. Non-object input to `maskParams` yields `{}`.
+- The public `maskParams` helper also tolerates non-JSON input so that its
+  output stays JSON-safe: BigInt values are stringified, function and symbol
+  properties are dropped, cycles are cut by the depth bound, and a cyclic
+  value under a credential-looking key becomes a redacted placeholder. (The
+  guard itself only ever stores normalized, JSON-shaped parameters.)
+
+This is best-effort defense in depth, not a guarantee: a secret under an
+innocent key and in an unrecognised format is not detected. Do not put
+credentials in tool parameters at all.
+
+### 11.3 Events written by the guard
+
+| Trigger | `type` | `result` | Extra fields |
+| --- | --- | --- | --- |
+| `call` → verdict `block` | `blocked` | `blocked` | `errorCode`, `reasonKeys`; `actor` = context/default actor; `requestId` from context |
+| `call` → verdict `allow` → handler returns | `executed` | `success` | `verdict: 'allow'`; written only after the handler settles |
+| `call` → verdict `allow` → handler throws/rejects | `executed` | `failure` | `errorCode: 'HANDLER_ERROR'`; handler message is **not** stored |
+| `call` → verdict `approve` / `confirm` | `approval_requested` | `pending` | `approvalId`, `fingerprint`, `verdict` (`approve`/`confirm`) |
+| `approve` succeeds | `approval_approved` | `approved` | `actor` = `approver` = approver label, `approvalId`, `fingerprint` |
+| `deny` succeeds | `approval_denied` | `denied` | `actor` = `approver`, `approvalId`, `fingerprint`, `note` = deny reason |
+| `execute` succeeds (handler returns) | `executed` | `success` | `verdict`/`decision` from the original approval; `approvalId`, `approver`, `fingerprint` |
+| `execute` handler throws/rejects | `executed` | `failure` | `errorCode: 'HANDLER_ERROR'`; `approvalId`, `approver`, `fingerprint`; consumption is **not** rolled back |
+| `execute` refused (any check in SPEC §10) | `blocked` | `blocked` | `errorCode`, `reasonKeys`, `approvalId`; `decision` fields where available |
+
+`evaluate`, `preview`, `getApproval`, `setEStop`, refused `approve`/`deny`
+calls and dispatcher-level failures (`GUARD_INVALID_TOOL_CALL`,
+`GUARD_NO_HANDLER`) do not write audit. `actor` defaults to `options.actor`,
+then the agent id, then `'host'`; `agent` is the agent id or `'unknown'`.
+Approval events use the approver as `actor`.
+
+### 11.4 Verification
+
+`verifyGuardAudit(chain)` checks, in order, for each event: the event is an
+object; `seq` equals the expected sequence (starting at 1); `prevHash` equals
+the previous event's `hash` (starting at `GENESIS_HASH`); and the recomputed
+`guardEventHash(event)` equals `event.hash`. On success it returns `{ ok: true,
+checked: chain.length }` (empty chain: `{ ok: true, checked: 0 }`). On failure
+it returns `{ ok: false, checked, brokenAtSeq, reason }` where `reason` is
+`sequence-gap` (an unexpected `seq`, e.g. a deleted or duplicated event),
+`prev-mismatch` (wrong previous hash), or `hash-mismatch` (any stored field was
+edited, or the event is malformed). `checked` counts events verified before the
+failure; `brokenAtSeq` is the expected sequence position that failed.
+
+`auditRoot(chain)` returns the last event's hash (or `GENESIS_HASH` for an
+empty chain) as a local root the host may anchor elsewhere. This package never
+anchors, signs, persists or transmits the chain.
+
+The chain is tamper-**evident**, not tamper-proof: editing, deleting or
+reordering the middle of a chain is detected, but anyone who can rewrite the
+whole chain can recompute a fresh valid one, and dropping events from the tail
+(or starting from an attacker-chosen prefix) is not detectable without an
+external anchor. `guard.audit()` returns a shallow copy of the event list;
+events are shared objects and must be treated as immutable (mutating one makes
+`verifyAudit()` report `hash-mismatch`). `createGuard({ audit })` accepts only
+a seed that passes `verifyGuardAudit` (a complete chain from seq 1); otherwise
+it throws `GuardConfigError` with code `AUDIT_CHAIN_INVALID`. The guard then
+continues from the seed's last `seq`/`hash`.
+
+## 12. Tool-loop adapters
+
+- `parseToolArguments(input)` accepts a JSON string, an object, or `undefined`
+  (as `{}`). It returns `{ ok: true, value }` with a normalized object, or
+  `{ ok: false, errorCode: 'GUARD_INVALID_ARGUMENTS', message }` for empty or
+  invalid JSON strings, JSON that is not an object, and any non-object input
+  other than `undefined`. It never throws.
+- `guardTool(guard, actionId, handler)` throws `TypeError` if `handler` is not
+  a function and returns `(params, context?) => guard.call(actionId, params,
+  handler, context)`.
+- `createToolDispatcher(guard, handlers)` returns `async (call, context?)`.
+  A tool call is `{ name, arguments?, input? }`; `arguments` takes precedence
+  over `input` when both are present. In order:
+  1. `call` is not an object or `name` is not a non-empty string →
+     `{ status: 'failure', action: '', errorCode: 'GUARD_INVALID_TOOL_CALL',
+     message }`; nothing is audited.
+  2. `handlers` has no **own** property `name` that is a function → `{ status:
+     'failure', action: name, errorCode: 'GUARD_NO_HANDLER', message }`;
+     nothing is audited and no handler runs. (Prototype properties never
+     resolve to handlers.)
+  3. Arguments are parsed with `parseToolArguments` (an absent `arguments` and
+     absent `input` count as `{}`). On failure the raw argument value is handed
+     to `guard.call` as parameters, which fails closed with
+     `GUARD_INVALID_PARAMS`; the refusal is audited as a `blocked` call and no
+     handler runs.
+  4. Otherwise `guard.call(name, parsed.value, handler, context)`.
+- The dispatcher keeps no policy of its own. A tool call that needs approval
+  returns `approval_required`/`confirmation_required` and the host decides,
+  approves and calls `execute` (or uses `callWithApproval`).
+
+## 13. Error, status and reason vocabulary
+
+Policy `errorCode`s (in `Decision.errorCode` and `blocked` outcomes):
+`ESTOP_ACTIVE`, `GUARD_INVALID_PARAMS`, `SEC_REDLINE_BLOCKED`,
+`CONN_NOT_CONNECTED`, `NET_EGRESS_DISABLED`, `PERM_DENIED`; `GUARD_BLOCKED` is
+a defensive fallback when a block decision carries no code.
+
+Approval / execution refusal codes: `APPR_NOT_FOUND`, `APPR_NOT_APPROVED`,
+`APPR_DENIED`, `APPR_ALREADY_USED`, `APPR_EXPIRED`, `APPR_PARAMS_CHANGED`,
+`GUARD_APPROVER_INVALID`. Handler failure: `HANDLER_ERROR`. Dispatcher and
+parsing: `GUARD_INVALID_ARGUMENTS` (parse result), `GUARD_NO_HANDLER`,
+`GUARD_INVALID_TOOL_CALL`. Outcome `status`: `success`, `failure`, `blocked`,
+`approval_required`, `confirmation_required`. `approve`/`deny` results: `{ ok:
+true, approval }` or `{ ok: false, approvalId, errorCode }`.
+
+Thrown (not returned) errors: `GuardError` with codes `GUARD_INVALID_PARAMS`
+(from `normalizeParams`), `GUARD_CLOCK_INVALID` (a `now()` that does not return
+a finite number); `GuardConfigError` (extends `GuardError`) with codes
+`ACTION_INVALID`, `CATALOG_INVALID`, `GUARD_CONFIG_INVALID`,
+`AUDIT_CHAIN_INVALID` and an `issues` array; `TypeError` for a non-function
+handler and for a non-boolean `setEStop` argument.
+
+Reason keys: `reason.estopActive`, `reason.invalidParams`, `reason.redline`,
+`reason.notConnected`, `reason.egressDisabled`, `reason.permissionMissing`,
+`reason.autoApproved`, `reason.unknownAction`, `reason.highRisk`,
+`reason.irreversible`, `reason.destructive`, `reason.manualApproval`,
+`reason.mediumRisk`, `reason.egressConfirm`, `reason.lowRisk`; red-line labels
+from §7; refusal reasons `reason.approvalNotFound`, `reason.approvalPending`,
+`reason.approvalDenied`, `reason.approvalConsumed`, `reason.approvalExpired`,
+`reason.approvalParamsChanged`, `reason.approvalRefused`,
+`reason.invalidApprover`. Rule validation strings are listed in §6.
+
+Unknown actions: not hard-blocked by default — they fall through to `approve`
+(high, irreversible, egress, destructive) and therefore require explicit
+approval. They are hard-blocked when a red line matches, when the permission or
+connection layer rejects them, when the egress switch is disabled, or during an
+e-stop.
+
+## 14. Non-goals (v0.1)
+
+No code execution, sandboxing or process isolation; no network, model or MCP
+transport; no persistence, database, WORM or external anchoring; no key
+management, signatures, encryption or authentication of approvers; no UI or
+i18n texts; no workflow/scheduling of human approvals; no streaming or
+cancellation; no dynamic or policy-as-code rules; no automatic approval expiry
+callbacks. Those belong to the integrating host. Interfaces may change before
+1.0.

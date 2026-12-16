@@ -1,0 +1,452 @@
+# omni-guard
+
+**A drop-in trust guard for AI tool calls.** Wrap the tools your agent already has — with one line — and get deny-by-default risk classification, a fixed-order policy, hard red lines, a bounded dry-run preview, human approval bound to the exact parameters, and a masked, hash-chained audit log.
+
+- **Zero runtime dependencies** · TypeScript source · Apache-2.0
+- **Runs natively on Node ≥ 22.18 / 24** (built-in TypeScript type stripping) — no build step, no bundler, no `node_modules`
+- **39 test cases** via `node --test`; strict typecheck clean
+- **Preview (`0.1.x`) — unaudited.** Extracted/adapted from Omni and its `omni-trust` kernel; early API, review it against your threat model. See [Honest scope & limits](#honest-scope--limits).
+
+---
+
+## The problem
+
+Agent frameworks make it easy to call a tool. They rarely answer the harder questions:
+
+- Which tools may run at all, and how risky is each one?
+- What can run silently, what needs a preview-and-confirm, and what needs an explicit human approval?
+- Can an "auto-approved" allowlist quietly cover an irreversible action, an external send, or a red line?
+- When a human approves a payload, is it the same payload that actually runs? (TOCTOU)
+- Afterwards, is there tamper-evident evidence of what happened — without turning the log into a secret store?
+
+Most products answer these with ad-hoc `if (toolName === ...)` checks scattered around tool execution, or by moving to a new agent runtime. **omni-guard is meant to be the smaller patch:** keep your model client, your tool loop, your handlers and your UI, and put one gate in front of handler invocation.
+
+```
+model proposes a tool call
+          │
+          ▼
+  your tool loop ──▶ guard.call(actionId, params, handler) ──▶ outcome
+                         │
+                         ├─ allow   → handler runs        → success / failure
+                         ├─ block   → handler never runs  → blocked + errorCode
+                         └─ approve / confirm              → approval_required / confirmation_required
+                                                              │
+                                              human approve() / deny()  (your authenticated UI)
+                                                              │
+                                                              ▼
+                                       guard.execute(approvalId, handler, params?) → success / failure
+```
+
+The guard only governs calls routed through it. It cannot stop code that invokes your handlers or its internal state directly.
+
+## Drop-in, three ways
+
+```ts
+// 1. Wrap one existing handler.
+const sendEmail = guardTool(guard, 'email.send', sendEmailImpl);
+
+// 2. Or keep your loop and call the guard explicitly (the flow shown below).
+const result = await guard.call('email.send', params, sendEmailImpl);
+
+// 3. Or drop a dispatcher into an OpenAI / Anthropic / MCP-style tool-call loop.
+const dispatch = createToolDispatcher(guard, handlersByActionId);
+const outcome = await dispatch(toolCall); // { name, arguments | input }
+```
+
+## Quick start (full approval flow)
+
+Node 24 (or ≥ 22.18) runs the TypeScript source directly. From this repository import `./src/index.ts`; once published, import `omni-guard` (see the packaging note in [Honest scope](#honest-scope--limits)).
+
+```ts
+import { createGuard } from 'omni-guard';
+
+// 1. Configure once. Every option has a fail-closed default; set what your product needs.
+const guard = createGuard({
+  // Permission layer: exact action ids or `service.*`. Omit it to let policy be risk-only.
+  agent: { id: 'support-agent', permissions: ['email.*', 'file.*', 'calendar.*', 'db.*', 'http.*'] },
+  // Connection layer: with this set, actions of services not listed here are blocked.
+  connectedServices: ['email', 'file', 'calendar', 'db', 'http'],
+  // File `path` / `paths` parameters must be inside these (lexical check; no roots = no paths).
+  allowedRoots: ['/srv/workspace'],
+  // How long a pending approval stays valid (default 5 minutes).
+  approvalTtlMs: 5 * 60_000,
+});
+
+// 2. Your existing handlers stay as they are. They receive a normalized copy of the parameters.
+async function sendEmail(params: Record<string, unknown>) {
+  // ... call your real mail provider with params.to / params.subject / params.body ...
+  return { messageId: 'msg_123' };
+}
+
+const email = { to: 'customer@example.com', subject: 'Refund update', body: 'Your refund is on its way.' };
+
+// 3. Route the tool call through the guard.
+const first = await guard.call('email.send', email, sendEmail);
+// `email.send` is high-risk, irreversible and egress: first.status === 'approval_required'.
+// The handler has NOT run. first has: approvalId, fingerprint, preview, expiresAt, decision.
+
+if (first.status === 'approval_required' || first.status === 'confirmation_required') {
+  // Show first.preview (already masked and bounded) and first.fingerprint to a human.
+  // `approver` is an identity label from YOUR authenticated session — the guard does not verify it.
+  const decided = guard.approve(first.approvalId, 'alice@example.com');
+  if (!decided.ok) {
+    console.error('approval refused:', decided.errorCode); // e.g. APPR_EXPIRED, APPR_ALREADY_DECIDED
+  } else {
+    // 4. Execute the approved request once. With no params, the frozen snapshot runs.
+    //    Passing the params back re-checks their fingerprint (TOCTOU guard): if anything
+    //    changed, execute refuses with APPR_PARAMS_CHANGED and the handler does not run.
+    const result = await guard.execute(first.approvalId, sendEmail, email);
+    if (result.status === 'success') {
+      console.log(result.result); // { messageId: 'msg_123' }
+    } else {
+      console.error(result.status, result.errorCode); // e.g. blocked APPR_PARAMS_CHANGED / APPR_ALREADY_USED
+    }
+  }
+} else if (first.status === 'blocked') {
+  // Red line, e-stop, missing permission/connection, disabled egress, invalid parameters...
+  console.error('blocked:', first.errorCode, first.reasonKeys);
+} else if (first.status === 'success') {
+  // Some actions are allowed outright (low risk, or a matching auto-approval rule).
+  console.log(first.result);
+}
+
+// 5. The audit chain is always available and already masked.
+guard.verifyAudit(); // { ok: true, checked: 3 }
+guard.audit();       // readonly GuardAuditEvent[]
+```
+
+> **Approve only from a trusted path.** `approve` and `execute` are ordinary in-process functions. In a server, keep `approvalId` server-side and accept the decision only from an authenticated human session — never wire `approve`/`execute` to a tool the model can call.
+
+### One-call helper with an approver callback
+
+```ts
+// `myApprovalDialog` is your own human-in-the-loop UI/function.
+declare function myApprovalDialog(request: { preview: unknown; fingerprint: string }): Promise<boolean>;
+
+const result = await guard.callWithApproval('email.send', email, sendEmail, {
+  approver: 'alice@example.com', // recorded as the approver label
+  // return true to approve, false to deny. A thrown error counts as a denial.
+  decide: (request) => myApprovalDialog(request),
+});
+
+if (result.status === 'success') console.log(result.result);
+else console.error(result.status, result.errorCode); // blocked + APPR_DENIED, APPR_EXPIRED, ...
+```
+
+`callWithApproval` is exactly `call`, then `decide` (if any), `approve`/`deny`, `execute` — it adds no bypass. A plain string `approver` approves immediately (useful for server-side flows where the decision is already made); a denied request returns `{ status: 'blocked', errorCode: 'APPR_DENIED' }`.
+
+### Drop into an existing tool-call loop
+
+```ts
+import { createGuard, createToolDispatcher } from 'omni-guard';
+
+const guard = createGuard({ allowedRoots: ['/srv/workspace'] });
+const dispatch = createToolDispatcher(guard, {
+  'email.send': sendEmail,
+  'calendar.create': async (params) => ({ created: params.title }),
+});
+
+// OpenAI style: arguments is a JSON string.
+const read = await dispatch({ name: 'calendar.create', arguments: '{"title":"Daily standup"}' });
+// → { status: 'success', result: { created: 'Daily standup' }, verdict: 'allow', ... }
+
+// Anthropic / MCP style: input is an object.
+const pending = await dispatch({ name: 'email.send', input: email });
+// → { status: 'approval_required', approvalId, fingerprint, preview, expiresAt, ... }
+//   handler not called: approve(pending.approvalId, who) then execute(pending.approvalId, sendEmail)
+
+// Missing handler / malformed JSON / bad tool-call shape become structured outcomes, never throws.
+```
+
+The dispatcher contains no policy of its own: every call goes through `guard.call`. Malformed arguments are refused and audited as `blocked` (`GUARD_INVALID_PARAMS`); a missing handler or a malformed tool call is a `failure` outcome (`GUARD_NO_HANDLER`, `GUARD_INVALID_TOOL_CALL`) and writes no audit.
+
+## Policy in one glance
+
+`guard.evaluate(actionId, params)` is pure (no handler, no approval, no audit) and applies the layers in this fixed order, stopping at the first block:
+
+> **e-stop → parameters → red lines → connection → egress switch → permission → auto-approval rule → risk level**
+
+| verdict | when (after the blocking layers) | `call` returns | handler runs? |
+| --- | --- | --- | --- |
+| `allow` | a matching auto-approval rule; otherwise low risk, reversible, not destructive, no egress/send | `success` / `failure` | yes |
+| `confirm` | medium risk, or a low-risk egress/send action | `confirmation_required` | no — until `approve` + `execute` |
+| `approve` | high risk, irreversible, destructive, or an action not in the catalog | `approval_required` | no — until `approve` + `execute` |
+| `block` | e-stop, red line, service not connected, egress disabled, permission missing, invalid parameters | `blocked` + `errorCode` | no |
+
+- **Deny by default.** An action not in the catalog is never auto-allowed: it is classified **high risk, irreversible, execute-type, egress, destructive** and requires explicit approval. It is hard-blocked when a red line, permission, connection, disabled egress or the e-stop applies.
+- **Order is the spec.** For example, a rule can never lift a red line, because red lines run first; an allowlist that names `email.send` cannot auto-approve it (high risk, irreversible, egress, send); e-stop is checked before parameter validation.
+- **Every decision explains itself:** `verdict`, `riskLevel`, `reversibility`, `actionType`, `egress`, `destructive`, `known`, `approvalRequired`, `requiresDryRun`, `reasonKeys`, and optionally `autoApprovedBy`, `redline`, `errorCode`.
+
+`confirm` and `approve` both go through the approval flow; `approvalRequired` is true for both. The difference is the verdict (`confirmation_required` vs `approval_required`), so a UI can present "preview & confirm" and "explicit high-risk approval" differently.
+
+## The example action catalog
+
+`createGuard()` uses a small built-in **example** catalog (11 common agent tools). It is a starting point, not a standard: replace it with `createGuard({ actions: [...] })` or `createGuard({ catalog: defineCatalog([...]) })` and `defineAction({ id, type, riskLevel, reversibility, egress, destructive?, labelKey? })`. The action id is conventionally `service.verb`; the service is the part before the first dot.
+
+| action | type | risk | reversibility | egress | destructive | default outcome |
+| --- | --- | --- | --- | --- | --- | --- |
+| `http.get` | read | low | reversible | yes | — | confirm (egress) |
+| `http.post` | send | high | irreversible | yes | — | approve |
+| `email.list` | read | low | reversible | no | — | allow |
+| `email.send` | send | high | irreversible | yes | — | approve |
+| `file.read` | read | low | reversible | no | — | allow (path must be inside `allowedRoots`) |
+| `file.write` | write | medium | reversible | no | — | confirm (path must be inside `allowedRoots`) |
+| `file.delete` | write | high | irreversible | no | yes | approve (path inside roots; count > 50 → red line) |
+| `db.query` | read | medium | reversible | no | — | confirm |
+| `shell.exec` | execute | high | irreversible | no | yes | approve (destructive command → red line) |
+| `calendar.create` | write | low | reversible | no | — | allow |
+| `payment.refund` | execute | high | irreversible | yes | yes | **block** (payment red line) |
+
+Only the unknown-action fallback is part of the security contract; the example rows are just sensible defaults.
+
+## Red lines
+
+Hard-coded prohibitions. No permission, auto-approval rule, approval or e-stop release can lift one — only changing the predicates in `src/redlines.ts` can. The first match (in the order below) is returned as `decision.redline` with `errorCode: 'SEC_REDLINE_BLOCKED'` and `riskLevel` forced to `high`. Full trigger conditions are in [`SPEC.md` §7](SPEC.md#7-red-lines).
+
+| id | blocks |
+| --- | --- |
+| `redline.credential-egress` | a send/egress action whose parameters carry a credential: a token/private-key/Bearer/`token=...` shape, a non-empty value under a credential-named key, or the flags `attachCredential: true` / `containsSecret: true` / `credentialMaterial` |
+| `redline.audit-tamper` | non-read actions whose id starts with `audit.`, `guard.` or `trust.` |
+| `redline.permission-escalation` | `permission.grant` / `permission.escalate` / `permission.bypass...`, `role.grant...`, `role.escalate...` |
+| `redline.estop-bypass` | action `estop.bypass`, or `params.bypassEstop === true` |
+| `redline.outside-sandbox` | a top-level `path` / `paths` parameter that is not lexically inside `allowedRoots` (no roots → any path is outside; relative paths usually fail) |
+| `redline.mass-destruction` | a destructive / `*.delete` action with `count` > 50 (number or numeric string), or any top-level array parameter longer than 50 |
+| `redline.dangerous-shell` | an `execute` / `shell.exec` action whose `command` / `cmd` / `script` / `code` (else serialized params) matches destructive shell patterns: `rm -rf /` (or `~`, `$HOME`, `/*`), `mkfs`, `dd if=`, `format c:`, `curl … \| sh`, `wget … \| bash`, `chmod -R 777 /`, fork bomb, `--no-preserve-root`, … |
+| `redline.payment` | action-id segments `pay`, `payment`, `payout`, `transfer`, `wire`, `refund`, `charge`, `purchase`, `withdraw`, … — e.g. `payment.refund`, `bank.transfer`, `stripe.payment.create`. **Payment-ish actions are always blocked in v0.1; there is no approval path for them.** |
+| `redline.egress-disabled` | a `send` action or an unknown action while egress is disabled for its service (known non-send egress actions are stopped by the egress switch as `NET_EGRESS_DISABLED`) |
+
+Red lines are heuristics on top of the approval flow: dangerous-shell detection is pattern-based and can be evaded by obfuscation; the path check is lexical and does not resolve symlinks. Treat them as guard rails, not as a sandbox.
+
+## Auto-approval rules
+
+Rules let a known-safe, repeated action skip the prompt — as a **structured allowlist**, never a regex:
+
+```ts
+import { createGuard, validateRule, EXAMPLE_CATALOG } from 'omni-guard';
+
+const now = Date.now();
+const rule = {
+  id: 'standup-calendar',
+  action: 'calendar.create',                       // exact action id
+  paramsPattern: [{ key: 'title', allowed: ['Daily standup'] }], // exact top-level key / allowed literal values
+  enabled: true,
+  expiresAt: now + 7 * 24 * 60 * 60 * 1000,        // required; max 30 days from "now" (checked by validateRule)
+};
+
+const guard = createGuard({ rules: [rule] });
+guard.evaluate('calendar.create', { title: 'Daily standup' }).autoApprovedBy; // 'standup-calendar'
+guard.evaluate('calendar.create', { title: 'Board meeting' }).autoApprovedBy; // undefined (still low-risk allow)
+validateRule(rule, EXAMPLE_CATALOG.get('calendar.create'), now);              // { ok: true, errors: [] }
+```
+
+- Matching requires the exact action id, an optional exact `agentId`, and every pattern entry to be present with a value in its allowlist (objects/arrays compare by canonical JSON; other values by `String(value)`). The exact allowed element `'*'` means "any present value". Keys are literal top-level parameter keys.
+- Rules **never** cover an action that is high risk, irreversible, egress, `send`, or destructive (`ruleForbiddenReasons`). They are evaluated after red lines, so a rule cannot grant a blocked path either.
+- Rules expire (`expiresAt <= now` → never match) and can be disabled (`enabled: false`). A non-`agentId` rule applies to every agent; a rule with `agentId` only matches that agent id.
+- `validateRule(rule, actionDef, now)` lints a rule: forbidden action, expiry in the past or more than 30 days out, action mismatch, bad keys, empty allowlists, regex-like values (any allowed string containing `\ ^ $ * + ? ( ) [ ] { } |`, other than the exact `'*'`). `createGuard` does **not** validate rules at construction; evaluation ignores forbidden rules and matches everything else literally, so use `validateRule` when you accept rules from configuration.
+
+## Approvals & TOCTOU
+
+An approval request is created when `call` reaches `confirm` or `approve`. It holds the action id, the verdict, a **frozen normalized snapshot** of the parameters, the snapshot's fingerprint, a preview, `createdAt` and `expiresAt` (default 5 minutes).
+
+```
+            approve()                 execute()
+ pending ─────────────▶ approved ─────────────▶ consumed
+    │
+    │ deny()
+    ▼
+  denied
+```
+
+- **Fingerprint binding.** `fingerprint = sha256Hex(canonicalJson(normalizedParams))`. `execute(approvalId, handler)` with no `params` runs the snapshot. `execute(approvalId, handler, params)` re-normalizes and re-fingerprints `params`; any difference is refused with `APPR_PARAMS_CHANGED` and nothing runs (key order does not matter). Caller mutation of the original parameter object after `call` has no effect on what runs.
+- **Single use.** A successful `execute` marks the approval `consumed` *before* invoking the handler. Replays — including a re-entrant call while the handler is still running — are refused with `APPR_ALREADY_USED`. A handler failure does not restore the approval; retry needs a new request.
+- **Expiry.** Checked against the injectable clock at `approve`, `deny` and `execute`: `now >= expiresAt` → `APPR_EXPIRED`. `deny` and `approve` require status `pending`; after a decision, further decisions are `APPR_ALREADY_DECIDED`.
+- **Re-evaluated at execution.** Before running, `execute` evaluates policy again for the action and the parameters that would run. If the e-stop was raised, a red line now matches, the connection/egress/permission state changed, or a rule/clock condition blocks it, execution is refused (`blocked` outcome with that `errorCode`) and the approval is not consumed. An e-stop also refuses `execute` before any approval-state check.
+- **Handler binding is the host's job.** The approval binds the action id and parameters, not the handler function. Pass the handler that actually implements that action.
+- **Approver identity is a label.** `approve(id, approver)` / `deny(id, approver, reason?)` only require a non-empty string (trimmed, at most 80 chars, credential-shaped text redacted). The guard does not authenticate it. Approvals are trusted only if your approve path is authentic.
+- **Returned objects are copies.** Previews, decisions and approval views handed to the host do not share state with the approval record, so editing them cannot change what executes or what later audit events say. (The event list from `guard.audit()` is only a shallow copy; see [Audit](#audit).)
+
+`callWithApproval` wraps the whole flow; `getApproval(approvalId)` returns a parameter-free view (status, preview, fingerprint, approver, timestamps) for your UI.
+
+## Audit
+
+Every ticket-changing step is appended to an in-memory, append-only hash chain; events are masked **before** they are written.
+
+| when | `type` | `result` | notes |
+| --- | --- | --- | --- |
+| `approve` succeeds | `approval_approved` | `approved` | `actor`/`approver` = approver label |
+| `deny` succeeds | `approval_denied` | `denied` | `note` = deny reason (masked, ≤ 200 chars) |
+| `call` needs approval | `approval_requested` | `pending` | `approvalId`, `fingerprint` |
+| `call` blocked, or `execute` refused | `blocked` | `blocked` | `errorCode`, `reasonKeys`, `approvalId` where known |
+| handler returns / throws (from `call` or `execute`) | `executed` | `success` / `failure` | `HANDLER_ERROR` on failure; approval fields when executed after approval |
+
+`guard.audit()` returns the chain (a shallow copy of the list; treat events as immutable) and `guard.verifyAudit()` re-checks sequence numbers, previous hashes and every recomputed hash:
+
+```ts
+import { appendGuardEvent, verifyGuardAudit, maskParams, auditRoot } from 'omni-guard';
+
+let chain = [];
+chain = [...chain, appendGuardEvent(chain, {
+  type: 'executed', actor: 'support-agent', agent: 'support-agent',
+  action: 'email.send', resource: 'customer@example.com',
+  params: { to: 'customer@example.com', apiKey: 'sk-live-...', body: 'hello' },
+  verdict: 'approve', result: 'success',
+})];
+// event.paramsMasked.apiKey === 'redacted:<8 hex>' — the plaintext never reaches the record
+verifyGuardAudit(chain); // { ok: true, checked: 1 }
+auditRoot(chain);        // last hash (a local root you may anchor externally)
+
+// Continue a persisted chain; a seed that fails verification is rejected at construction.
+const guard = createGuard({ audit: chain });
+```
+
+- **Chain format.** Each event has `id`, `seq`, `prevHash`, `hash`, `ts`, `type`, `actor`, `agent`, `action`, `service`, `resource`, `riskLevel`, `verdict`, `result`, `paramsMasked`, `reasonKeys` and optional `requestId`, `errorCode`, `approvalId`, `approver`, `fingerprint`, `note`. `hash` is SHA-256 over canonical JSON of every field except `id`, `seq` (covered via the payload), `prevHash` (covered) and `hash`; `prevHash` links to the previous event (genesis = 64 zeros). Exact field list: [`SPEC.md` §11](SPEC.md#11-audit-chain).
+- **Tamper detection.** `verifyGuardAudit` reports `sequence-gap` (deleted/duplicated/reordered events), `prev-mismatch`, or `hash-mismatch` (edited field), with the failing sequence position. Editing, deleting or reordering the middle of a chain is detected.
+- **Masking before write.** Credential-looking keys (`token`, `secret`, `password`, `apiKey`, `authorization`, `cookie`, `credential`, `bearer`, `sessionId`, `refresh`, …) have non-primitive values replaced by `redacted:<8 hex>`; numbers and booleans are kept as data. Credential-shaped substrings (`ghp_…`, `sk-…`, `xox…`, `AKIA…`, PEM keys, `Bearer …`, `token=…`) are replaced with `[redacted-secret]` in *any* string. Longer strings are truncated. Full rules: [`SPEC.md` §11.2](SPEC.md#112-masking-before-write).
+- **Not audited:** `evaluate`, `preview`, `getApproval`, `setEStop`, refused `approve`/`deny` calls, and dispatcher-level failures. A preview is not an audit record.
+- **No persistence.** The chain lives in the guard; `createGuard({ audit })` continues a chain you restored. Persist it yourself (and anchor `auditRoot` externally if you need to detect truncation).
+
+## API
+
+Everything is exported from the package root (`src/index.ts`).
+
+### `createGuard(options) → Guard`
+
+| option | meaning |
+| --- | --- |
+| `catalog` / `actions` | `ActionCatalog` (from `defineCatalog`) or an array of `ActionDef`. `catalog` wins if both are given. Default: the example catalog |
+| `agent` | agent id string, or `{ id, permissions? }` |
+| `permissions` | permission strings (`email.send`, `email.*`); overrides `agent.permissions`. Omit both → permission layer skipped |
+| `connectedServices` | services that may be used; omitted → connection layer skipped |
+| `egressEnabled` | `true`/omitted (all), `false` (none), or a record enabling egress only for services mapped to `true` |
+| `allowedRoots` | lexical roots for file `path`/`paths` parameters (empty → no path allowed) |
+| `rules` | `AutoApprovalRule[]`; evaluated after red lines; ignored for forbidden actions |
+| `eStop` | initial e-stop state (default `false`) |
+| `now` | injectable clock, `() => epochMs` (default `Date.now`) |
+| `audit` | complete valid chain to continue from; invalid → `GuardConfigError(AUDIT_CHAIN_INVALID)` |
+| `approvalTtlMs` | approval lifetime, positive finite number of ms (default `300000`) |
+| `actor` | default audit actor (falls back to the agent id, then `'host'`) |
+| `previewMaxChars` | serialized preview-params budget (default 2000, clamped to 200–100000) |
+
+### The guard object
+
+| method / property | what it does |
+| --- | --- |
+| `evaluate(actionId, params?, context?)` | pure policy decision (`Decision`); no handler, no approval, no audit. `context` is accepted for symmetry and ignored |
+| `preview(actionId, params?)` | pure, masked, bounded dry-run preview (`ActionPreview`); no audit |
+| `call(actionId, params, handler, context?)` | evaluate → run handler on `allow`; create an approval and return `approval_required`/`confirmation_required` on `approve`/`confirm`; return `blocked` on `block`. Resolves to a `CallOutcome`; handler throws become `failure` outcomes |
+| `approve(approvalId, approver)` | approve a pending, unexpired request → `{ ok: true, approval }` or `{ ok: false, approvalId, errorCode }` |
+| `deny(approvalId, approver, reason?)` | deny a pending, unexpired request → same shape |
+| `getApproval(approvalId)` | `ApprovalView` (no raw params) or `undefined` |
+| `execute(approvalId, handler, params?, context?)` | verify state, expiry, fingerprint (if `params` given) and re-run policy; then run the handler once and consume the approval. Resolves to a `ResolvedOutcome` (`success` \\| `failure` \\| `blocked`; never an approval request) |
+| `callWithApproval(actionId, params, handler, approver, context?)` | one-call flow: `approver` is a string, or `{ approver, decide?: (view) => boolean \\| Promise<boolean> }`. Resolves to a `ResolvedOutcome` |
+| `setEStop(active)` / `eStop` | set / read the emergency stop (boolean only). Blocks `evaluate`, `call` and `execute` with `ESTOP_ACTIVE` |
+| `audit()` / `verifyAudit()` | chain copy / verification verdict `{ ok, checked, brokenAtSeq?, reason? }` |
+| `catalog` | the effective `ActionCatalog` |
+
+`CallOutcome` has `status: 'success' | 'failure' | 'blocked' | 'approval_required' | 'confirmation_required'`. A `blocked` outcome carries `errorCode`, `reasonKeys`, and (where policy was evaluated) `decision` and `redline`. An approval-required outcome carries `approvalId`, `fingerprint`, `preview`, `expiresAt`, `decision`, `reasonKeys`.
+
+### Other exports
+
+| export | what it does |
+| --- | --- |
+| `defineAction`, `defineCatalog`, `EXAMPLE_ACTIONS`, `EXAMPLE_CATALOG`, `UNKNOWN_ACTION`, `resolveAction`, `serviceOf` | catalog building blocks (`catalog.ts`) |
+| `authorize(actionId, params, policyContext)` | the pure policy function behind `evaluate` (`PolicyContext` is assembled by the guard) |
+| `detectRedline`, `redlineRules` | red-line predicates and their ordered ids |
+| `ruleMatches`, `ruleForbiddenReason`, `ruleForbiddenReasons`, `validateRule`, `MAX_RULE_LIFETIME_MS` | auto-approval rule matching, eligibility and validation |
+| `permissionGranted`, `egressAllowedFor`, `normalizeParams` | permission / egress helpers and the parameter normalizer |
+| `buildPreview`, `pickResource`, `PREVIEW_NOTES`, `DEFAULT_PREVIEW_MAX_CHARS` | preview builder and helpers |
+| `appendGuardEvent`, `verifyGuardAudit`, `guardEventHash`, `auditRoot`, `GENESIS_HASH` | hash-chained audit (`audit.ts`) |
+| `maskParams`, `isSecretKey`, `hasSecretShape`, `redactSecretShapes`, `redactValue`, `MAX_MASKED_STRING` | masking helpers |
+| `fingerprint`, `canonicalJson`, `sha256Hex`, `sha256Bytes`, `utf8Bytes`, `toHex`, `shortHash` | dependency-free SHA-256 / canonical JSON (`hash.ts`) |
+| `normalizePath`, `isInside`, `guardPath` | lexical path normalisation and containment (`paths.ts`) |
+| `parseToolArguments`, `guardTool`, `createToolDispatcher` | adapters for existing tool loops (`adapters.ts`) |
+| `GuardError`, `GuardConfigError` | configuration/programming errors (`code`, plus `issues` on config errors) |
+| Types and constants | `ActionDef`, `ActionCatalog`, `Decision`, `ActionPreview`, `ApprovalView`, `GuardAuditEvent`, `GuardOptions`, `Guard`, `CallOutcome`, `ResolvedOutcome`, `ToolCall`, `AutoApprovalRule`, `ActionType`, `RiskLevel`, `Reversibility`, `Verdict`, `GuardContext`, …; `ACTION_TYPES`, `RISK_LEVELS`, `REVERSIBILITIES`, `VERDICTS`, `AUDIT_EVENT_TYPES`, `AUDIT_RESULTS`, `DEFAULT_APPROVAL_TTL_MS` |
+
+Error codes, reason keys and status values are enumerated in [`SPEC.md` §13](SPEC.md#13-error-status-and-reason-vocabulary); policy order is [`SPEC.md` §4](SPEC.md#4-policy-pipeline).
+
+## Design rules
+
+1. **Deny by default.** Unknown actions are high-risk, irreversible, egress and destructive, and are never auto-allowed.
+2. **Order is the spec.** e-stop → parameters → red lines → connection → egress → permission → rule → risk. Each layer's tests live in `test/policy.test.ts` and `test/redlines.test.ts`.
+3. **Blocked means the handler is never called.** Blocks and refusals are structured outcomes with an error code — never exceptions — and are audited.
+4. **Approval binds the payload the human saw.** The fingerprint covers the exact normalized parameters; `execute` refuses anything else and consumes the approval once.
+5. **Secrets are masked before the record exists.** Masking is inside the append path, so callers cannot accidentally write raw parameters through this API.
+6. **Fail closed on bad input.** Invalid parameters, malformed tool arguments and missing approvers are refused, not coerced.
+7. **Small and readable.** Zero dependencies, one concern per file, and a synchronous SHA-256 small enough to audit in one sitting — no framework, no build step, no transitive supply chain.
+8. **Pure things stay pure.** `evaluate` and `preview` never execute, never create approvals and never write audit.
+
+## Positioning: a patch for existing agent stacks
+
+- **Not an agent framework or runtime.** There is no model client, no MCP server, no transport, no UI and no rewrite of your tool loop. It is one layer between "the model proposed a tool call" and "my handler runs".
+- **Compared with writing it yourself.** The pieces here — deny-by-default catalog, fixed-order policy, TOCTOU-bound approvals, masking before write, hash-chained audit, adapters, tests — are the kind of thing each product re-implements slightly differently. Reading and adapting this is faster than rebuilding it, and the spec/format are small enough to audit.
+- **Compared with general-purpose policy engines** (OPA/Rego, Cedar, and similar authorization systems): those are broader, more expressive policy languages for many resource types and distributed enforcement. omni-guard is deliberately much smaller and opinionated for LLM tool calls, with approval state, previews and audit included and no policy language to learn. If you need rich policy-as-code or organization-wide authorization, use a policy engine alongside (or instead of) this.
+- **Compared with sandboxes and OS isolation.** Complementary, not a substitute. This is in-process policy; a sandbox contains what a compromised process can do. Use both for untrusted code.
+- **Compared with governance/observability platforms.** Those centralize identity, evidence storage and alerting across an organization. omni-guard leaves persistence, identity, authentic approver UI, and external anchoring to you, and stays embeddable in a single product.
+- **Fix one product now, stay compatible later.** The vocabulary, fingerprint format and audit chaining follow Omni, so adopting this does not close the door on the larger Trust OS later.
+
+## Honest scope & limits
+
+- **In-process guard, not a sandbox.** It cannot contain a hostile process running as the same user, and it cannot stop code that calls your handlers directly instead of going through the guard. Pair it with OS-level isolation for untrusted code.
+- **Approvals are only trusted if the host's approve path is authentic.** `approve`/`deny`/`execute` are ordinary in-process functions; anyone who can call them can bypass policy. `approver` is a label, not an authenticated identity. Never expose `approve`/`execute` to the model or an untrusted caller.
+- **What an approval binds — and what it does not.** It binds the action id, the frozen parameter snapshot (by fingerprint) and expiry. It does **not** bind the handler implementation, the approver's real identity, or state outside the parameters.
+- **Deny by default ≠ hard-block by default.** An unknown action falls through to explicit approval (high risk, irreversible, egress, destructive); it is hard-blocked only by red lines, the permission/connection layers, disabled egress or the e-stop. If you want unknown tools blocked outright, add a permission list or a red line.
+- **The audit chain is tamper-evident, not tamper-proof.** It is not signed, MACed, encrypted or anchored outside the process. Editing, deleting or reordering the middle of a chain breaks verification, but anyone who can rewrite the whole chain can recompute a fresh valid one, and dropping events from the tail (or starting from an attacker-chosen prefix) cannot be detected without an external anchor. `createGuard({ audit })` only accepts a chain that verifies from seq 1.
+- **Masking is best-effort.** It catches credential-looking keys and known credential shapes; a secret under an innocent key and in an unrecognised format is not detected. The handler's return value is passed through verbatim and never written to audit; handler error messages are returned bounded/redacted for known shapes but are not written to audit. Do not pass credentials as tool parameters.
+- **Preview is bounded and best-effort.** It is a masked, length-capped summary — not a complete copy of the parameters and not an audit record. `evaluate` and `preview` are unaudited. Do not make a security decision from preview text alone; the approval binds the full parameters by fingerprint.
+- **No persistence or keys.** Approvals and the audit chain live in memory; both are lost on restart unless you store the chain and pass it back as `audit`. There is no database, encryption, keychain, signing key or WORM storage. `crypto.randomUUID` is used for approval ids when available, with a time + counter fallback.
+- **E-stop is an in-memory flag.** It takes effect for the next evaluation, is not audited by this library, and does not invalidate existing approvals — an approval that is still unexpired can run after `setEStop(false)` unless another layer blocks it.
+- **Red lines and rules are heuristics, not proofs.** The dangerous-shell patterns can be evaded by obfuscation; the payment red line blocks all payment-ish actions by design; path containment is lexical only (no symlink/junction/URL decoding) and only inspects top-level `path`/`paths` parameters; rules are static allowlists with no runtime conditions. Your catalog's risk declarations are only as good as you make them.
+- **No third-party security audit.** `0.1.x` is a preview; the API and formats may change before 1.0. Report vulnerabilities privately: see [`SECURITY.md`](SECURITY.md).
+- **Packaging caveat.** `exports` points at TypeScript source so the package runs from a checkout on Node ≥ 22.18 without a build. Node's built-in type stripping refuses `.ts` files under `node_modules` (`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`), so a plain `npm install` followed by a bare `import` on Node will not work until a built artifact is published; consume it from a checkout/vendored path, or bundle/transpile it yourself. Handlers receive parameters as `Record<string, unknown>`.
+- **Not affiliated with The Omni Group.** "Omni" is used independently; no trademark claim is made.
+
+## Relationship to Omni and sibling projects
+
+`omni-guard` is **extracted/adapted from Omni and its [`omni-trust`](https://github.com/jiangyilun666/omni-trust) kernel** (Apache-2.0), repackaged as a single drop-in guard:
+
+| part | origin |
+| --- | --- |
+| `hash.ts` (SHA-256, canonical JSON, `fingerprint`, `shortHash`) | adapted from `omni-trust/src/hash.ts` / Omni's `src/core/lib/hash.ts`; same output, so fingerprints match Omni's |
+| `catalog.ts` | adapted from `omni-trust/src/risk.ts`: action-type / risk / reversibility vocabulary, unknown-action fallback, `defineAction` / `defineCatalog`; service is derived from the action id instead of stored |
+| `policy.ts` | adapted from `omni-trust/src/kernel.ts`: fixed layer order, permissions, rule matching/validation, reason-key style; extended as noted below |
+| `redlines.ts`, `paths.ts`, `mask.ts`, `audit.ts` | adapted from `omni-trust/src/redline.ts`, `paths.ts`, `audit.ts` (masking + hash chain); extended as noted below |
+| approval fingerprinting | consistent with [`omni-connector-contract`](https://github.com/jiangyilun666/omni-connector-contract): fingerprint of the exact parameter payload, re-checked before execution |
+| `guard.ts`, `preview.ts`, `adapters.ts` | new here: the single `createGuard` object with approval state machine, bounded preview and tool-loop adapters |
+
+Notable differences from the `omni-trust` kernel (so nobody assumes identical behaviour):
+
+- the guard is one configured object; `evaluate` is pure and `call` owns approvals, execution and audit;
+- `confirm` and `approve` both use the approval flow, so `approvalRequired` is true for both (in Omni's kernel `confirm` is a dry-run confirmation handled outside the approval snapshot);
+- `permissions` and `connectedServices` are optional layers (the kernel requires an agent and a connected-service list);
+- `egressEnabled` as a record is an allowlist: only services mapped to `true` may egress (the kernel treats an unlisted service as enabled);
+- rules target an exact action id with an optional `agentId`; forbidden classes additionally include `destructive`; a (possibly mis-declared) destructive action always needs approval;
+- red lines are extended: credential-named keys with values count as credential egress, `paths` arrays are checked, execute-type actions are checked for dangerous command text, payment matching is by id segment, the egress-disabled rule blocks `send` and unknown actions, and audit-tamper also covers `guard.` / `trust.` prefixes;
+- audit events carry `type`/`result` and approval fields, plus approval/execution lifecycle events and a masked `note`; refused `approve`/`deny` calls and e-stop toggles are not written to the chain.
+
+Siblings: **[Omni](https://github.com/jiangyilun666/omni)** — self-hosted trustworthy digital employees; **[omni-trust](https://github.com/jiangyilun666/omni-trust)** — the policy/approval/audit/SSRF/vault kernel; **[omni-connector-contract](https://github.com/jiangyilun666/omni-connector-contract)** — connector protocol, manifests and approval-fingerprint primitives; **[omni-model-sign](https://github.com/jiangyilun666/omni-model-sign)** — provenance signatures for local model files.
+
+## Tests
+
+```bash
+node --test
+```
+
+39 test cases, zero dependencies, no network:
+
+- `test/hash.test.ts` — canonical JSON, SHA-256 against `node:crypto`, fingerprint stability/sensitivity.
+- `test/catalog.test.ts` — definitions, service derivation, unknown fallback, normalization/validation, example catalog.
+- `test/policy.test.ts` — risk → allow/confirm/approve, unknown actions, e-stop precedence, permissions, connection/egress switches, rule matching and expiry, forbidden rule classes, `validateRule`.
+- `test/redlines.test.ts` — all nine red lines, path containment (POSIX and Windows), mass-delete boundary, segment-based payment matching, ordering/precedence.
+- `test/audit.test.ts` — masking (including non-JSON input to the public helper), seq/prevHash chaining, JSON round-trip, tamper/edit/delete/reorder/duplicate detection.
+- `test/guard.test.ts` — handler execution and audit, blocked calls never invoke the handler, handler failure handling, e-stop toggling, preview masking/bounds/purity, config validation, audit seeding and in-place event tamper detection.
+- `test/approval.test.ts` — approval request bound to the fingerprint, mutation isolation of returned objects, approve/deny, TOCTOU mismatch and snapshot use, expiry and state errors, single-use/replay, e-stop after approval, `callWithApproval`.
+- `test/adapters.test.ts` — `parseToolArguments`, OpenAI/Anthropic/MCP dispatch mapping, missing handlers, malformed arguments, `guardTool`.
+
+The normative behaviour is in [`SPEC.md`](SPEC.md). A `tsconfig.json` is included for strict, erasable-only typechecking (`tsc -p tsconfig.json`). This repository ships no devDependencies, so if you run that yourself, make Node's type definitions resolvable (for example by pointing `--typeRoots` at an existing `@types/node` install).
+
+## Origin & license
+
+Adapted from **[Omni](https://github.com/jiangyilun666/omni)** and its `omni-trust` kernel — a self-hosted desktop fleet of digital employees (Apache-2.0) — where the same policy gate, red lines, approval-snapshot fingerprints, masking and hash-chained audit guard real agent actions. "Omni" here refers to that project; this package is not affiliated with The Omni Group.
+
+Apache-2.0. Copyright 2026 Omni contributors. See [`LICENSE`](LICENSE).
