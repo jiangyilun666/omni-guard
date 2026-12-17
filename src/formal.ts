@@ -1283,7 +1283,52 @@ interface GuardModelMismatch {
 /* CLI                                                                        */
 /* -------------------------------------------------------------------------- */
 
-const isMain = (import.meta as unknown as { main?: boolean }).main === true;
+export interface CliEntryMeta {
+  /** `import.meta.main`; absent on runtimes that do not implement it. */
+  main?: boolean;
+  /** `import.meta.url` of this module. */
+  url?: string;
+}
+
+function sameNormalizedPath(a: string, b: string): boolean {
+  if (a === b) return true;
+  // Windows drive-letter paths are case-insensitive; POSIX paths are not.
+  return /^[A-Za-z]:\//.test(a) && a.toLowerCase() === b.toLowerCase();
+}
+
+/**
+ * True only when this module is the process entry script.
+ *
+ * `import.meta.main` is the primary signal (Node ≥ 22.18 / 24.2+). On runtimes
+ * without it (Node 24.0–24.1 and others) fall back to comparing
+ * `process.argv[1]` with the module's `import.meta.url` — no `node:url` import
+ * is needed, and the module stays side-effect free when imported by another
+ * entry (test runner, `import()`, a wrapper script). If the paths cannot be
+ * compared (for example a symlinked entry path), matching basenames of
+ * `formal.ts` are treated as the entry so `node src/formal.ts` never silently
+ * prints nothing.
+ */
+export function isCliEntry(meta: CliEntryMeta, argv1: string | undefined): boolean {
+  if (meta.main !== undefined) return meta.main === true;
+  if (typeof argv1 !== 'string' || argv1 === '' || typeof meta.url !== 'string') return false;
+  let urlPath: string;
+  try {
+    urlPath = decodeURIComponent(new URL(meta.url).pathname);
+  } catch {
+    return false;
+  }
+  const normalizedUrl = urlPath.replace(/\\/g, '/').replace(/^\/+([A-Za-z]:\/)/, '$1');
+  const normalizedArgv = argv1.replace(/\\/g, '/');
+  if (sameNormalizedPath(normalizedUrl, normalizedArgv)) return true;
+  const urlBase = normalizedUrl.slice(normalizedUrl.lastIndexOf('/') + 1);
+  const argvBase = normalizedArgv.slice(normalizedArgv.lastIndexOf('/') + 1);
+  return urlBase === 'formal.ts' && argvBase === 'formal.ts';
+}
+
+const isMain = isCliEntry(
+  import.meta as unknown as CliEntryMeta,
+  typeof process !== 'undefined' && Array.isArray(process.argv) ? process.argv[1] : undefined,
+);
 if (isMain) {
   const summary = verifyGuardPolicy();
   process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);

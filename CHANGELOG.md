@@ -73,8 +73,22 @@ and formats may change before 1.0. This project is not third-party audited.
   `solver.ts` and `formal.ts`.
 - Package version `0.2.0`; `npm run formal` script added.
 - README, SPEC (new §11.5, §15–§17) and SECURITY updated; CHANGELOG added.
-- Test suite: 39 → 69 test cases (new `evidence`, `sequence` and `formal`
-  test files).
+- Test suite: 39 → 71 test cases (new `evidence`, `sequence` and `formal`
+  test files, including the CLI-entry and subprocess checks).
+
+### Fixed
+
+- `npm run formal` / `node src/formal.ts` no longer silently prints nothing and
+  exits 0 on runtimes without `import.meta.main` (Node 24.0–24.1; `engines`
+  allows ≥ 22.18). `isCliEntry(meta, argv1)` now falls back to comparing
+  `process.argv[1]` with `import.meta.url` when `import.meta.main` is absent,
+  with a `formal.ts` basename match as a last resort for symlinked entry
+  paths. Importing `formal.ts` from another entry (test runner, `import()`,
+  another script) remains side-effect free; no `node:url` import is added.
+  Covered by `isCliEntry` unit tests and a subprocess test that runs the CLI
+  and imports the module.
+- `src/redlines.ts` header comment now points at SPEC §7 (red lines) instead of
+  §6 (auto-approval rules).
 
 ### Notes
 

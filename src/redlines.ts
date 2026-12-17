@@ -7,7 +7,7 @@
  * credential-shaped keys are detected in addition to value shapes, file `paths`
  * arrays are checked alongside `path`, and the egress-switch red line blocks
  * unknown and `send` actions when egress is disabled. The exact trigger table
- * is normative in SPEC.md §6; change these predicates (not the docs) if your
+ * is normative in SPEC.md §7; change these predicates (not the docs) if your
  * product needs a different red-line set.
  */
 import { hasSecretShape, isSecretKey } from './mask.ts';

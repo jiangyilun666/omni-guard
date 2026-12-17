@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import {
   SolverUnsupportedError,
   conjunctionSatisfiable,
   flipSolverFact,
+  isCliEntry,
   negateSolverFact,
   satisfiesDnf,
   solveFormula,
@@ -244,6 +247,59 @@ test('verifyGuardPolicy: all bounded properties hold on the real policy and ever
     result.witnesses.map((witness) => witness.mutant),
     result.mutants.map((mutant) => mutant.id),
   );
+});
+
+test('isCliEntry: import.meta.main wins; without it, argv[1] is compared with the module URL', () => {
+  const meta = (url: string, main?: boolean): { url: string; main?: boolean } =>
+    main === undefined ? { url } : { url, main };
+  // Primary signal: import.meta.main (present on Node 24.21; false when imported by a test runner).
+  assert.equal(isCliEntry(meta('file:///repo/src/formal.ts', true), '/repo/src/formal.ts'), true);
+  assert.equal(isCliEntry(meta('file:///repo/src/formal.ts', true), '/repo/other.ts'), true);
+  assert.equal(isCliEntry(meta('file:///repo/src/formal.ts', false), '/repo/src/formal.ts'), false);
+
+  // Fallback when import.meta.main is undefined (Node 24.0–24.1 and other runtimes).
+  assert.equal(isCliEntry(meta('file:///repo/src/formal.ts'), '/repo/src/formal.ts'), true);
+  assert.equal(isCliEntry(meta('file:///repo/src/formal.ts'), '/repo/other.ts'), false);
+  assert.equal(isCliEntry(meta('file:///repo/src/formal.ts'), undefined), false);
+  assert.equal(isCliEntry(meta('file:///repo/src/formal.ts'), ''), false);
+  // Windows drive-letter URLs vs backslash argv paths (case-insensitive on drive paths).
+  assert.equal(
+    isCliEntry(meta('file:///C:/repo/omni-guard/src/formal.ts'), 'C:\\repo\\omni-guard\\src\\formal.ts'),
+    true,
+  );
+  assert.equal(
+    isCliEntry(meta('file:///C:/repo/omni-guard/src/formal.ts'), 'c:\\REPO\\omni-guard\\src\\formal.ts'),
+    true,
+  );
+  // Another script (e.g. a test file) is not the entry; a symlinked/renamed path with
+  // the same formal.ts basename is still treated as the entry so the CLI cannot silently no-op.
+  assert.equal(isCliEntry(meta('file:///repo/src/formal.ts'), '/repo/test/formal.test.ts'), false);
+  assert.equal(isCliEntry(meta('file:///repo/src/formal.ts'), '/linked/formal.ts'), true);
+  assert.equal(isCliEntry(meta('not a url'), '/repo/src/formal.ts'), false);
+});
+
+test('formal CLI: node src/formal.ts prints the JSON summary; importing the module does not run the CLI', () => {
+  const repoRoot = fileURLToPath(new URL('../', import.meta.url));
+  const stdout = execFileSync(process.execPath, ['src/formal.ts'], { cwd: repoRoot, encoding: 'utf8' });
+  const parsed = JSON.parse(stdout) as { ok: boolean; checkedStates: number; properties: unknown[]; witnesses: unknown[] };
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.checkedStates, 92_160);
+  assert.equal(parsed.properties.length, 8);
+  assert.equal(parsed.witnesses.length, 6);
+
+  // Importing the module directly must be side-effect free: exactly the probe's line,
+  // no JSON summary and no exit code change from the module.
+  const formalUrl = new URL('../src/formal.ts', import.meta.url).href;
+  const probe = execFileSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `import(${JSON.stringify(formalUrl)}).then((module) => console.log('IMPORTED:' + typeof module.verifyGuardPolicy));`,
+    ],
+    { cwd: repoRoot, encoding: 'utf8' },
+  );
+  assert.equal(probe.trim(), 'IMPORTED:function');
 });
 
 test('verifyGuardPolicy: a property-only pass ({ mutants: false }) still verifies the model and all properties', () => {

@@ -4,7 +4,7 @@
 
 - **Zero runtime dependencies** · TypeScript source · Apache-2.0
 - **Runs natively on Node ≥ 22.18 / 24** (built-in TypeScript type stripping) — no build step, no bundler, no `node_modules`
-- **69 test cases** via `node --test`; bounded policy verification via `npm run formal`
+- **71 test cases** via `node --test`; bounded policy verification via `npm run formal`
 - **Preview (`0.2.x`) — unaudited.** Extracted/adapted from Omni and its `omni-trust` kernel; early API, review it against your threat model. See [Honest scope & limits](#honest-scope--limits).
 
 ---
@@ -435,7 +435,7 @@ Everything is exported from the package root (`src/index.ts`).
 | `appendGuardEvent`, `verifyGuardAudit`, `guardEventHash`, `auditRoot`, `GENESIS_HASH` | hash-chained audit (`audit.ts`); `appendGuardEvent` accepts optional `evidenceId` |
 | `createTaintTracker`, `evaluateSequenceHit`, `sequenceApplies`, `DEFAULT_SEQUENCE_RULES` | cross-call taint/sequence layer (`sequence.ts`); `SequenceOptions`, `SequenceRule`, `SequenceAppliesTo`, `TaintTracker`, `SequenceContext` types |
 | `computeEvidenceId`, `EVIDENCE_ID_PATTERN`, `isEvidenceId` | evidence identity (`evidence.ts`) |
-| `verifyGuardPolicy` | bounded formal policy verification (`formal.ts`); `VerifyGuardPolicyOptions`, `GuardPolicyVerification`, `FormalPropertyResult`, `MutantResult`, `ConcreteWitness` types |
+| `verifyGuardPolicy`, `isCliEntry` | bounded formal policy verification (`formal.ts`); `VerifyGuardPolicyOptions`, `GuardPolicyVerification`, `FormalPropertyResult`, `MutantResult`, `ConcreteWitness`, `CliEntryMeta` types. `isCliEntry(meta, argv1)` is the CLI-entry check used by `formal.ts` and its tests |
 | `solveFormula`, `conjunctionSatisfiable`, `solverEq`/`solverNeq`/`solverLt`/`solverLte`/`solverGt`/`solverGte`/`solverIn`/`solverNotIn`/`solverTruthy`/`solverFalsy`, `solverFact`, `solverVar`, `solverConst`, `solverSet`, `negateSolverFact`, `flipSolverFact`, `solverFactHolds`, `satisfiesDnf`, `SolverUnsupportedError` | small finite-domain DNF solver (`solver.ts`), adapted from agent-contract; exported for reuse/tests |
 | `maskParams`, `isSecretKey`, `hasSecretShape`, `redactSecretShapes`, `redactValue`, `MAX_MASKED_STRING` | masking helpers |
 | `fingerprint`, `canonicalJson`, `sha256Hex`, `sha256Bytes`, `utf8Bytes`, `toHex`, `shortHash` | dependency-free SHA-256 / canonical JSON (`hash.ts`) |
@@ -460,6 +460,7 @@ npm run formal        # = node src/formal.ts — prints the JSON summary, exit c
 - **Negative controls (non-vacuity).** Six mutants are run against the same states through a reference pipeline whose unmutated output is compared with the real `authorize` on all 92,160 states (0 mismatches in the shipped run): `remove-redline-layer`, `weaken-payment-redline` (only `redline.payment` dropped), `remove-estop-layer`, `remove-connection-layer`, `allow-forbidden-rule-class`, `remove-sequence-layer`. Each must produce a concrete witness `{ action, params, paramsValue, config, verdict, errorCode, autoApprovedBy, redline, sequence, reasonKeys, oracle }`; if any survives, `ok` is false. The shipped run: 8/8 properties hold, 6/6 mutants caught, 92,160 states, 13 model variables / 13 model terms (12 realizable; one over-approximating term is not reachable in the domain), 0 real states outside the model.
 - **What a pass means — and does not.** It means the listed properties hold across these representatives and the real code paths they exercise. It is **bounded model checking over a declared finite abstraction, not a general SMT proof**: it does not quantify over arbitrary catalogs, action ids, parameter shapes or handler code; it does not cover hosts that bypass the guard, handlers that invoke tools directly, obfuscated parameters, or red-line regex evasion. The abstraction's variables are hand-written from the pipeline; the refinement check and the exhaustive real-code pass catch drift between that abstraction and the shipped helpers within the domain, not outside it.
 - `test/formal.test.ts` asserts the domain sizes, all property results, the mutant witness conditions, and a `{ mutants: false }` run. The full run takes a few seconds locally.
+- **CLI entry detection.** `node src/formal.ts` / `npm run formal` prints the JSON summary and exits 1 when `ok` is false. Entry detection uses `import.meta.main` when the runtime provides it and otherwise (Node 24.0–24.1 and runtimes without it) compares `process.argv[1]` with `import.meta.url`, with a `formal.ts` basename match as a last resort for symlinked paths; importing `formal.ts` from another entry stays side-effect free. No `node:url` import is used.
 
 ## Design rules
 
@@ -533,7 +534,7 @@ Siblings: **[Omni](https://github.com/jiangyilun666/omni)** — self-hosted trus
 node --test
 ```
 
-69 test cases, zero dependencies, no network:
+71 test cases, zero dependencies, no network:
 
 - `test/hash.test.ts` — canonical JSON, SHA-256 against `node:crypto`, fingerprint stability/sensitivity.
 - `test/catalog.test.ts` — definitions, service derivation, unknown fallback, normalization/validation, example catalog.
@@ -545,7 +546,7 @@ node --test
 - `test/adapters.test.ts` — `parseToolArguments`, OpenAI/Anthropic/MCP dispatch mapping, missing handlers, malformed arguments, `guardTool`.
 - `test/sequence.test.ts` — tracker matching (exact vs substring), bounded memory/eviction, source labels, result propagation across transforms, declassify/`propagateResults`, custom rules and `appliesTo` AND semantics, default `seq.exfiltration` / `seq.untrusted-execution`, policy precedence, `evaluate` purity, approval re-check at `execute`, config validation.
 - `test/evidence.test.ts` — vector A and `computeEvidenceId` validation, 0.1.0-compatible event hashing vs `evidenceId` hashing, append-time cleaning, allow-path `fingerprint` + `evidenceId` on executed events, blocked/approval/executed/refusal event storage, legacy chain continuation.
-- `test/formal.test.ts` — solver domain reasoning and finite-domain witnesses/unsat/budget, plus the bounded verifier: exact domain sizes, all eight properties, mutant witnesses, refinement, reference-policy equivalence, `{ mutants: false }`.
+- `test/formal.test.ts` — solver domain reasoning and finite-domain witnesses/unsat/budget, plus the bounded verifier: exact domain sizes, all eight properties, mutant witnesses, refinement, reference-policy equivalence, `{ mutants: false }`, the `isCliEntry` fallback (`import.meta.main` absent), and a subprocess check that `node src/formal.ts` prints the JSON summary while importing `formal.ts` does not run the CLI.
 
 `npm run formal` (or `node src/formal.ts`) runs the bounded verifier and prints its JSON summary.
 

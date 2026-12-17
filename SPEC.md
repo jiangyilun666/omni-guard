@@ -816,7 +816,13 @@ Event storage and hash compatibility are specified in §11.1 and §11.5.
 root) runs a **bounded model check** of the policy chain. `options.mutants`
 defaults to `true`; `{ mutants: false }` skips the negative controls.
 `node src/formal.ts` / `npm run formal` prints the JSON result and exits 1
-when `ok` is false. The verifier is deterministic, offline and reads no files.
+when `ok` is false. Entry detection (`isCliEntry(meta, argv1)`) uses
+`import.meta.main` when the runtime provides it; on runtimes without it (Node
+24.0–24.1, while `engines` allows ≥ 22.18) it falls back to comparing
+`process.argv[1]` with `import.meta.url`, then to matching `formal.ts`
+basenames for symlinked entry paths. Importing `formal.ts` from another entry
+(test runner, `import()`, another script) is side-effect free; no `node:url`
+import is used. The verifier is deterministic, offline and reads no files.
 
 **Declared finite domain** (exact): 20 actions — 18 known representatives
 (`email.list`, `email.send`, `http.get`, `file.write`, `file.delete`,
