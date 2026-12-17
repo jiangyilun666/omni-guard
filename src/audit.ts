@@ -175,8 +175,11 @@ export function appendGuardEvent(chain: readonly GuardAuditEvent[], input: Guard
 }
 
 /**
- * Walk a chain in order and verify sequence numbers, previous hashes and each
- * recomputed hash. A chain must start at seq 1 with the genesis previous hash.
+ * Walk a chain in order and verify sequence numbers, event ids, previous
+ * hashes and each recomputed hash. A chain must start at seq 1 with the
+ * genesis previous hash. `id` must equal `evt-` + seq zero-padded to six
+ * digits (0.3.0); a mismatch reports reason `id-mismatch` (the hash does not
+ * cover `id`).
  */
 export function verifyGuardAudit(chain: readonly GuardAuditEvent[]): AuditVerdict {
   if (!Array.isArray(chain)) return { ok: false, checked: 0, brokenAtSeq: 1, reason: 'hash-mismatch' };
@@ -189,6 +192,11 @@ export function verifyGuardAudit(chain: readonly GuardAuditEvent[]): AuditVerdic
     }
     if (event.seq !== expectedSeq) {
       return { ok: false, checked: expectedSeq - 1, brokenAtSeq: expectedSeq, reason: 'sequence-gap' };
+    }
+    // The event id is derived from the sequence number (0.3.0). The hash does
+    // not cover `id`, so an edited/renumbered id must be checked explicitly.
+    if (event.id !== `evt-${expectedSeq.toString().padStart(6, '0')}`) {
+      return { ok: false, checked: expectedSeq - 1, brokenAtSeq: expectedSeq, reason: 'id-mismatch' };
     }
     if (event.prevHash !== expectedPrev) {
       return { ok: false, checked: expectedSeq - 1, brokenAtSeq: expectedSeq, reason: 'prev-mismatch' };

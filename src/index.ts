@@ -21,3 +21,6 @@ export * from './guard.ts';
 export * from './adapters.ts';
 export * from './solver.ts';
 export * from './formal.ts';
+export * from './approval-machine.ts';
+export * from './report.ts';
+export * from './version.ts';

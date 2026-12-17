@@ -1,12 +1,14 @@
-# omni-guard — behavioural specification (v0.2)
+# omni-guard — behavioural specification (v0.3)
 
-Normative contract for omni-guard 0.2.0. The shipped implementation and the
-assertions in `test/*.test.ts` define 0.2.0 behaviour; if this file and the code
+Normative contract for omni-guard 0.3.0. The shipped implementation and the
+assertions in `test/*.test.ts` define 0.3.0 behaviour; if this file and the code
 disagree, treat it as a bug and open an issue. Sections marked **informative**
 are not part of the contract. Sections 1–14 describe the 0.1.0 base and remain
 normative except where updated inline (policy order, audit fields); §15–§17 add
 the 0.2.0 sequence/taint layer, evidence identity and bounded formal
-verification. Everything in `0.2.x` is a preview and un-audited.
+verification (extended in 0.3.0); §18–§19 add the bounded approval
+state-machine check and the publishable verification report. Everything in
+`0.3.x` is a preview and un-audited.
 
 ## 1. Scope and vocabulary
 
@@ -525,15 +527,22 @@ evidenceId omit the field and hash exactly as in 0.1.0 (§11.1).
 ### 11.4 Verification
 
 `verifyGuardAudit(chain)` checks, in order, for each event: the event is an
-object; `seq` equals the expected sequence (starting at 1); `prevHash` equals
+object; `seq` equals the expected sequence (starting at 1); the event `id`
+equals `evt-` + `String(seq).padStart(6, '0')` (0.3.0); `prevHash` equals
 the previous event's `hash` (starting at `GENESIS_HASH`); and the recomputed
 `guardEventHash(event)` equals `event.hash`. On success it returns `{ ok: true,
 checked: chain.length }` (empty chain: `{ ok: true, checked: 0 }`). On failure
 it returns `{ ok: false, checked, brokenAtSeq, reason }` where `reason` is
 `sequence-gap` (an unexpected `seq`, e.g. a deleted or duplicated event),
-`prev-mismatch` (wrong previous hash), or `hash-mismatch` (any stored field was
-edited, or the event is malformed). `checked` counts events verified before the
-failure; `brokenAtSeq` is the expected sequence position that failed.
+`id-mismatch` (missing, edited, unpadded or otherwise non-derived `id`; `id` is
+not part of the hashed payload, so this check is explicit), `prev-mismatch`
+(wrong previous hash), or `hash-mismatch` (any stored field was edited, or the
+event is malformed). `checked` counts events verified before the failure;
+`brokenAtSeq` is the expected sequence position that failed. Events produced by
+`appendGuardEvent`/`createGuard` always carry the derived id (`evt-000001`,
+…), so existing chains remain valid. Unknown event members are ignored by
+`verifyGuardAudit` in 0.3.0 (the hash covers the known fields only); the
+omni-receipt port adds strict unknown-member rejection for evidence-pack v2.
 
 `auditRoot(chain)` returns the last event's hash (or `GENESIS_HASH` for an
 empty chain) as a local root the host may anchor elsewhere. This package never
@@ -810,13 +819,17 @@ The supply body used for the vector is the canonical JSON of
 (no `attestationDigest` field); `supplyDigest = sha256Hex(canonicalJson(body))`.
 Event storage and hash compatibility are specified in §11.1 and §11.5.
 
-## 17. Bounded formal verification (0.2.0)
+## 17. Bounded formal verification (0.2.0, extended 0.3.0)
 
 `verifyGuardPolicy(options?)` (exported from `src/formal.ts` and the package
-root) runs a **bounded model check** of the policy chain. `options.mutants`
-defaults to `true`; `{ mutants: false }` skips the negative controls.
-`node src/formal.ts` / `npm run formal` prints the JSON result and exits 1
-when `ok` is false. Entry detection (`isCliEntry(meta, argv1)`) uses
+root, synchronous) runs a **bounded model check** of the policy chain.
+`options.mutants` defaults to `true`; `{ mutants: false }` skips the negative
+controls. The approval state-machine check is the separate async
+`verifyApprovalStateMachine()` (§18); the report generator is §19.
+`node src/formal.ts` / `npm run formal` prints the combined JSON summary
+(policy verification result plus `approvalStateMachine`, with `ok` = both) and
+exits 1 when it is false. `--report json|markdown|both` emits the report
+(§19). Entry detection (`isCliEntry(meta, argv1)`) uses
 `import.meta.main` when the runtime provides it; on runtimes without it (Node
 24.0–24.1, while `engines` allows ≥ 22.18) it falls back to comparing
 `process.argv[1]` with `import.meta.url`, then to matching `formal.ts`
@@ -841,30 +854,51 @@ a rule for every action id, title-matching rules) × 2 allowed-root sets
 20 × 16 × 288 = 92,160; `checkedStates` counts the states evaluated with the
 real helpers.
 
-**Properties** (8): `redline-blocks`, `redline-blocks-regardless-of-config`,
-`redline-precedes-sequence`, `estop-dominance`,
-`forbidden-rule-classes-never-allowed`, `rule-matched-eligible-auto-approves`,
-`connection-layer-not-skipped`, `sequence-block-not-lifted`. For each, the
-concrete check derives the premise and oracle values from the real
-`detectRedline`, `ruleForbiddenReason`, `ruleMatches`, `evaluateSequenceHit`
-and the configuration, and checks the real `authorize` decision. A property is
-reported `holds` only when both `symbolicHolds` and `exhaustiveHolds` are
-true, with zero violations.
+**Properties** (11; 0.3.0 adds three sequence-rule properties). Each property
+has an `id`, natural-language `description`, formal-ish `predicate`, and
+`model: 'policy' | 'composite'`.
+- Policy properties (8): `redline-blocks`, `redline-blocks-regardless-of-config`,
+  `redline-precedes-sequence`, `estop-dominance`,
+  `forbidden-rule-classes-never-allowed`, `rule-matched-eligible-auto-approves`,
+  `connection-layer-not-skipped`, `sequence-block-not-lifted`.
+- Composite sequence-rule properties (3): `seq-exfiltration-default-rule`
+  (`taintSensitive ∧ egressAction ∧ ¬estop ∧ paramsValid ∧ ¬redline ⇒
+  SEC_SEQUENCE_BLOCKED ∧ verdict=block ∧ sequenceRule=exfiltration ∧
+  autoApproved=false`), `seq-untrusted-execution-default-rule`
+  (`taintUntrusted ∧ executeAction ∧ (¬taintSensitive ∨ ¬egressAction) ∧
+  ¬estop ∧ paramsValid ∧ ¬redline ⇒ ... sequenceRule=untrusted`), and
+  `seq-exfiltration-precedes-untrusted` (both default rules apply ⇒
+  `sequenceRule=exfiltration`). For each, the concrete check derives the
+  premise and oracle values from the real `detectRedline`,
+  `ruleForbiddenReason`, `ruleMatches`, `evaluateSequenceHit` and the
+  configuration, and checks the real `authorize` decision; the sequence
+  properties also check `decision.sequence.ruleId`, `labelKey` and labels. A
+  property is reported `holds` only when both `symbolicHolds` and
+  `exhaustiveHolds` are true, with zero violations.
 
 **Symbolic layer:** `src/solver.ts` adapts agent-contract's `formal.py`
 (Apache-2.0) — finite-domain DNF/domain reasoning (equality, disequality,
 membership, bounds, truthiness, variable-variable comparisons) extended with
 explicit finite domains, witness-producing search (`solveFormula`), a node
-budget and fail-loud unsupported handling. The abstraction has 13 variables
-(10 input features + `error`, `verdict`, `autoApproved`) and 13 DNF terms
-(`buildModel`); it is a hand-written over-approximation of the pipeline.
-Properties are proven by showing the violation DNF (model term ∧ premise ∧
-negated conclusion) unsatisfiable over the declared abstract domains.
+budget and fail-loud unsupported handling. The policy abstraction has 13
+variables (10 input features + `error`, `verdict`, `autoApproved`) and 13 DNF
+terms (`buildModel`); it is a hand-written over-approximation of the pipeline.
+The default sequence-rule model has 5 variables (`sequenceRule` ∈
+{none, exfiltration, untrusted}, `taintSensitive`, `taintUntrusted`,
+`egressAction`, `executeAction`) and 7 DNF terms (`buildRuleModel`) encoding
+the default rule order (`seq.exfiltration` before `seq.untrusted-execution`).
+The composite model is the 91-term cross product linked by
+`sequence = (sequenceRule != none)`. Properties are proven by showing the
+violation DNF (model term ∧ premise ∧ negated conclusion) unsatisfiable over
+the declared abstract domains.
 
 **Refinement and equivalence:** every concrete state's feature/outcome
-assignment must be admitted by the abstraction; the shipped run reports 0
-states outside the model. 12 of the 13 abstract terms are realized by the
-domain; the remaining term (`ruleEligible=true`, `ruleMatched=false`,
+assignment must be admitted by the policy abstraction, and every state's
+sequence-rule features (`taintSensitive`, `taintUntrusted`, `egressAction`,
+`executeAction`, `sequenceRule` derived from the real tracker and
+`evaluateSequenceHit`) must be admitted by the rule model; the shipped run
+reports 0 states outside either model. 12 of the 13 policy terms are realized
+by the domain; the remaining term (`ruleEligible=true`, `ruleMatched=false`,
 `risk=approve`) is an unreachable over-approximation. A reference pipeline
 (`referenceAuthorize`) is compared field-by-field with the real `authorize`
 on all 92,160 states (0 mismatches in the shipped run); the mutants are
@@ -878,16 +912,131 @@ where the real policy passes the property; if any mutant is not caught, `ok`
 is false.
 
 **Result:** `{ ok, bounded, domain, checkedStates, properties, mutants,
-witnesses, solver, model, scope }`. `ok` requires all properties to hold, no
-real state outside the model, no reference-policy mismatch, and (when
-mutants run) every mutant caught. `scope` states the bounded meaning.
+witnesses, solver, model, scope }`. `solver` adds `ruleVariables: 5`,
+`ruleTerms: 7`, `compositeTerms: 91`; `model.sequenceRuleModel` reports
+`{ variables, terms, statesOutsideModel }`; each property adds `predicate`
+and `model`. `ok` requires all properties to hold, no real state outside
+either model, no reference-policy mismatch, and (when mutants run) every
+mutant caught. `scope` states the bounded meaning.
 
 **Honest limits:** this is bounded model checking over a declared finite
 abstraction, not a general SMT proof. It does not quantify over arbitrary
 catalogs, action ids, parameter shapes or handler code; it does not cover
 hosts that bypass the guard, handlers that call tools directly, obfuscated
-parameters, or red-line regex evasion. The abstraction's features and terms
-are hand-written; the refinement check and exhaustive real-code pass catch
-drift inside the domain only. A pass means the listed properties hold across
-these representatives and the real code paths they exercise — nothing
-stronger.
+parameters, or red-line regex evasion. The sequence-rule model covers only
+the default rules (`seq.exfiltration`, `seq.untrusted-execution`); custom
+sequence rules are exercised by tests, not proven. The abstraction's features
+and terms are hand-written; the refinement check and exhaustive real-code
+pass catch drift inside the domain only. A pass means the listed properties
+hold across these representatives and the real code paths they exercise —
+nothing stronger.
+
+## 18. Approval state-machine bounded verification (0.3.0)
+
+`verifyApprovalStateMachine()` (exported from `src/approval-machine.ts` and the
+package root, async) exhaustively replays finite operation sequences against
+fresh **real** `createGuard` instances with a recording handler, an injectable
+clock (`approvalTtlMs = 1000`) and a real audit chain.
+
+- **Declared bound:** sequence length 4 over declared alphabets; 11,296
+  sequences and 45,184 step transitions in total. Every prefix of every
+  sequence is checked, so all sequences of length 1–4 are covered.
+  - `email-approval` (10 operations, 10^4 sequences): `call-send`,
+    `call-allowed`, `approve`, `deny`, `execute`, `execute-changed`,
+    `execute-fail`, `toggle-estop`, `tick-expiry`, `taint-secret`. The guard
+    has `email.send` (approval-required), `calendar.create` (allow) and a
+    default-rule taint tracker; the email body is the tracked token.
+  - `catalog-redline` (6 operations, 6^4 sequences): `call-note`, `approve`,
+    `deny`, `execute`, `execute-changed`, `mutate-catalog`. A host-supplied
+    mutable `ActionCatalog` wrapper changes `note.save` from a
+    write/medium/non-egress definition to a send/high/irreversible/egress
+    definition between call and execute, so the credential-egress red line
+    appears only at execute (the guard re-reads the catalog).
+- **Invariants** (8; each checked after every one of the 45,184 transitions):
+  1. `handler-requires-authorization` — the handler is invoked only after an
+     allow-verdict call or an execute of an approval that was `approved` and
+     unexpired at step start; at most one invocation per step.
+  2. `at-most-one-invocation-per-approval` — a single approvalId causes at
+     most one handler invocation over the whole sequence.
+  3. `refused-or-unapproved-never-invokes-handler` — blocked / approval-request
+     calls, blocked executes (pending, denied, expired, changed-params,
+     replayed, missing, e-stop / sequence / red-line re-check) and operations
+     that take no handler never invoke it.
+  4. `executed-params-match-approved-fingerprint` — handler parameters
+     fingerprint equals the approved fingerprint (execute) or the normalized
+     requested parameters (allow call).
+  5. `execute-consumes-and-recheck-preserves-approval` — a success or failure
+     execute leaves the approval `consumed` (handler failure does not
+     un-consume it); a blocked execute leaves its status unchanged.
+  6. `replayed-execute-refused` — executing a consumed approval returns
+     `APPR_ALREADY_USED` and does not invoke the handler.
+  7. `audit-chain-verifies-after-every-step` — `verifyAudit().ok` and the
+     audit chain never shrinks.
+  8. `executed-audit-event-matches-invocation` — the latest audit event is an
+     `executed` event for the action with the handler parameters fingerprint
+     and the matching success/failure result.
+- **Coverage** (reported per path; all required keys must be > 0 for `ok`):
+  allow-path executions, approved executions, handler failures consumed,
+  pending/denied/expired/changed-params/replayed/missing-approval refusals,
+  execute-time e-stop / sequence / red-line re-check blocks, and
+  tainted/red-line/e-stop blocked calls. The shipped run exercises all of
+  them.
+- **Negative controls:** the same invariants run over two broken guard
+  wrappers (`broken-refused-execute-runs-handler`: a blocked execute still
+  runs the handler; `broken-double-invocation`: a successful execute runs it
+  twice) over a reduced alphabet (`call-send`, `approve`, `execute`) of
+  length 4. Each must be caught and produce a violation witness; otherwise
+  `ok` is false.
+- **Result:** `{ ok, bounded, method, sequenceLength, sequencesChecked,
+  transitionsChecked, handlerInvocations, invariants, scenarios, coverage,
+  requiredCoverage, violations, negativeControls, scope }`.
+- **Honest limits:** the exploration covers only the declared alphabets,
+  operation sequences of length 4, the real `createGuard` with the described
+  catalogs/options, a recording stub handler and no concurrency. It is not a
+  proof over arbitrary hosts, operations, TTLs, catalogs or handler code.
+
+## 19. Bounded verification report (0.3.0)
+
+`src/report.ts` builds the publishable **bounded verification report** from
+`verifyGuardPolicy()` and `verifyApprovalStateMachine()`:
+`buildVerificationReport(options?)` (async) returns the structured
+`VerificationReport`; `formatVerificationReport(report, 'json' | 'markdown')`
+returns the content; `generateVerificationReport({ format? })` (async) returns
+`{ format, content, report, contentDigest }`;
+`computeVerificationReportDigest(report)` computes the digest.
+
+- **Contents:** `reportSchemaVersion: 1`, `tool` (`name`, `version`,
+  `license`), `title`, `kind: 'bounded-verification-report'`, `summary` (ok,
+  bounded, property/mutant/state-machine counts, invariant/negative-control
+  counts, model-refinement and replica mismatch counts), `method` (overall,
+  policy, sequence, approval state machine), `scope` (statement, assumptions,
+  out of scope, limits), `domain` (policy domain, sequence-rule model,
+  approval scenarios), `policy` (checked states, solver, model), `properties`
+  (statement, predicate, model, method, symbolic/exhaustive/overall holds,
+  checked states, violations), `mutants` (caught, caughtByModel, witness
+  summary), `approvalStateMachine` (the full result), and `reproduction`
+  (commands + notes).
+- **Volatile fields:** `generatedAt` (ISO), `nodeVersion`, `gitCommit` (set
+  by the CLI from `git rev-parse --short HEAD`, or `unknown`). They are
+  excluded from the digest and may differ between regenerations.
+- **Digest:** `contentDigest = sha256Hex(canonicalJson(report minus {
+  generatedAt, nodeVersion, gitCommit, contentDigest }))`. Any change to
+  non-volatile content changes the digest; changing only the volatile fields
+  does not.
+- **CLI:** `node src/formal.ts --report json|markdown [--out FILE]` prints the
+  report or writes it to `FILE`; `--report both` writes
+  `verification-report.json` and `VERIFICATION.md` at the repository root
+  (rejects `--out`); `npm run formal:report` is `--report both`.
+  `npm run formal` without `--report` keeps printing the JSON summary (now
+  including `approvalStateMachine` and the combined `ok`).
+- **Committed artifacts:** `VERIFICATION.md` and `verification-report.json` at
+  the repository root, generated by `npm run formal:report`.
+  `test/report.test.ts` regenerates the report with the committed volatile
+  values and asserts exact equality of the JSON, the Markdown and
+  `contentDigest`, so the committed report cannot drift from the verifier.
+  `generatedAt`/`nodeVersion`/`gitCommit` in the committed files are the
+  values at generation time and are not asserted against the current
+  environment.
+- **Honesty:** the report and its Markdown call this a **bounded verification
+  report, not a universal proof**, and list assumptions, out-of-scope areas
+  and limits. A pass is not a third-party audit.

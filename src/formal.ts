@@ -400,10 +400,103 @@ function buildModel(skip: ModelSkip = {}): SolverTerm[] {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Default sequence-rule model (labels + action class → rule id)             */
+/* -------------------------------------------------------------------------- */
+
+const SENSITIVE_LABELS: readonly string[] = ['pii', 'secret', 'credential'];
+
+/**
+ * Abstract variables for the default sequence-rule mapping:
+ * - `taintSensitive`: at least one matched label is pii/secret/credential;
+ * - `taintUntrusted`: `untrusted` is among the matched labels;
+ * - `egressAction`: the effective definition egresses (egress or send);
+ * - `executeAction`: the effective definition is execute-type;
+ * - `sequenceRule`: `none`, `exfiltration` or `untrusted` (the default rule hit).
+ */
+const RULE_DOMAINS: SolverDomains = {
+  sequenceRule: ['none', 'exfiltration', 'untrusted'],
+  taintSensitive: [false, true],
+  taintUntrusted: [false, true],
+  egressAction: [false, true],
+  executeAction: [false, true],
+};
+
+/**
+ * DNF terms for the default rules evaluated in order:
+ *   seq.exfiltration        : sensitive label + egress action
+ *   seq.untrusted-execution : untrusted label + execute-type action
+ * `seq.exfiltration` is first, so a sensitive-tainted egress execute action
+ * (e.g. an unknown action) is classified as exfiltration. The seven terms are
+ * mutually exclusive for the default rule set.
+ */
+function buildRuleModel(): SolverTerm[] {
+  return [
+    // seq.exfiltration wins when a sensitive label meets an egress action.
+    [F.eq('sequenceRule', 'exfiltration'), F.eq('taintSensitive', true), F.eq('egressAction', true)],
+    // seq.untrusted-execution when exfiltration does not apply: (¬sensitive ∨ ¬egress).
+    [
+      F.eq('sequenceRule', 'untrusted'),
+      F.eq('taintSensitive', false),
+      F.eq('taintUntrusted', true),
+      F.eq('executeAction', true),
+    ],
+    [
+      F.eq('sequenceRule', 'untrusted'),
+      F.eq('egressAction', false),
+      F.eq('taintUntrusted', true),
+      F.eq('executeAction', true),
+    ],
+    // No rule applies: ¬(sensitive ∧ egress) ∧ ¬(untrusted ∧ execute).
+    [
+      F.eq('sequenceRule', 'none'),
+      F.eq('taintSensitive', false),
+      F.eq('taintUntrusted', false),
+    ],
+    [
+      F.eq('sequenceRule', 'none'),
+      F.eq('taintSensitive', false),
+      F.eq('executeAction', false),
+    ],
+    [
+      F.eq('sequenceRule', 'none'),
+      F.eq('egressAction', false),
+      F.eq('taintUntrusted', false),
+    ],
+    [
+      F.eq('sequenceRule', 'none'),
+      F.eq('egressAction', false),
+      F.eq('executeAction', false),
+    ],
+  ];
+}
+
+/**
+ * Compose the policy abstraction with the default-rule abstraction by linking
+ * the policy's `sequence` feature to `sequenceRule != none`. A sequence block
+ * term in the composite is therefore only reachable when the default rule
+ * model derives a rule id.
+ */
+function buildCompositeModel(policyModel: SolverTerm[], ruleModel: SolverTerm[]): SolverTerm[] {
+  const terms: SolverTerm[] = [];
+  for (const policyTerm of policyModel) {
+    for (const ruleTerm of ruleModel) {
+      const ruleFact = ruleTerm.find(
+        (fact) => fact.left.kind === 'var' && fact.left.name === 'sequenceRule' && fact.op === '==' && fact.right.kind === 'const',
+      );
+      const ruleValue = ruleFact !== undefined && ruleFact.right.kind === 'const' ? ruleFact.right.value : undefined;
+      if (ruleValue === undefined) throw new Error('omni-guard formal: rule model term is missing sequenceRule');
+      terms.push([...policyTerm, ...ruleTerm, F.eq('sequence', ruleValue !== 'none')]);
+    }
+  }
+  return terms;
+}
+
+/* -------------------------------------------------------------------------- */
 /* Features and evaluation                                                    */
 /* -------------------------------------------------------------------------- */
 
 type RiskOutcome = 'allow' | 'confirm' | 'approve';
+type SequenceRuleLabel = 'none' | 'exfiltration' | 'untrusted' | 'other';
 
 interface FeatureVector {
   estop: boolean;
@@ -416,8 +509,21 @@ interface FeatureVector {
   ruleEligible: boolean;
   ruleMatched: boolean;
   risk: RiskOutcome;
+  /** True when the matched labels include a sensitive label (pii / secret / credential). */
+  taintSensitive: boolean;
+  /** True when the matched labels include `untrusted`. */
+  taintUntrusted: boolean;
+  /** True when the effective definition is an egress action (egress or send). */
+  egressAction: boolean;
+  /** True when the effective definition is execute-type. */
+  executeAction: boolean;
+  /** The rule id the tracker's default rules select for the matched labels (`none` when no rule hits). */
+  sequenceRule: SequenceRuleLabel;
 }
 
+// Feature order used to key the concrete-state index for mutant witnesses. It
+// deliberately covers only the policy-model variables (the schema of the 13
+// policy terms); the sequence-rule features are checked by the rule model.
 const INPUT_FEATURE_ORDER = [
   'estop',
   'paramsValid',
@@ -452,6 +558,8 @@ interface StateEvaluation {
   paramsValid: boolean;
   hit: RedlineHit | null;
   seqHit: SequenceHit | null;
+  /** Labels matched by the tracker for this state's parameters (empty when no tracker / invalid params). */
+  matchedLabels: string[];
   ruleEligible: boolean;
   features: FeatureVector;
 }
@@ -474,19 +582,28 @@ function evaluateState(state: StateRef): StateEvaluation {
   let hit: RedlineHit | null = null;
   let seqHit: SequenceHit | null = null;
   let ruleMatched = false;
+  let matchedLabels: string[] = [];
   if (params !== undefined) {
     hit = detectRedline(
       { action: state.actionId, def, known, params, egressAllowed },
       { allowedRoots: state.config.allowedRoots },
     );
     if (state.config.tracker !== undefined) {
-      const labels = state.config.tracker.match(params);
-      seqHit = evaluateSequenceHit(def, labels, state.config.tracker.rules);
+      matchedLabels = state.config.tracker.match(params);
+      seqHit = evaluateSequenceHit(def, matchedLabels, state.config.tracker.rules);
     }
     ruleMatched = state.config.rules.some((rule) =>
       ruleMatches(rule, { action: state.actionId, agentId: AGENT_ID, params }, NOW),
     );
   }
+  const sequenceRule: SequenceRuleLabel =
+    seqHit === null
+      ? 'none'
+      : seqHit.ruleId === 'seq.exfiltration'
+        ? 'exfiltration'
+        : seqHit.ruleId === 'seq.untrusted-execution'
+          ? 'untrusted'
+          : 'other';
   const features: FeatureVector = {
     estop: state.config.eStop,
     paramsValid,
@@ -498,8 +615,24 @@ function evaluateState(state: StateRef): StateEvaluation {
     ruleEligible: ruleForbiddenReason(def) === null,
     ruleMatched,
     risk: riskClassOf(def),
+    taintSensitive: matchedLabels.some((label) => label === 'pii' || label === 'secret' || label === 'credential'),
+    taintUntrusted: matchedLabels.includes('untrusted'),
+    egressAction: def.egress || def.type === 'send',
+    executeAction: def.type === 'execute',
+    sequenceRule,
   };
-  return { state, def, known, params, paramsValid, hit, seqHit, ruleEligible: features.ruleEligible, features };
+  return {
+    state,
+    def,
+    known,
+    params,
+    paramsValid,
+    hit,
+    seqHit,
+    matchedLabels,
+    ruleEligible: features.ruleEligible,
+    features,
+  };
 }
 
 function envOf(evaluation: StateEvaluation, decision: Decision): SolverAssignment {
@@ -526,8 +659,14 @@ function assignmentKey(assignment: SolverAssignment): string {
 
 interface PropertySpec {
   id: string;
+  /** Precise natural-language statement. */
   description: string;
-  premise: SolverFact[];
+  /** Formal-ish predicate over the abstract variables. */
+  predicate: string;
+  /** Which symbolic model proves it: the policy pipeline or the composite (policy × default sequence-rule mapping). */
+  model: 'policy' | 'composite';
+  /** DNF premise: the property applies when at least one premise term holds. */
+  premises: SolverTerm[];
   conclusion: SolverFact[];
 }
 
@@ -536,50 +675,69 @@ const PROPERTY_SPECS: readonly PropertySpec[] = [
     id: 'redline-blocks',
     description:
       'A declared red-line violation never escapes the red-line layer: if detectRedline hits, the decision blocks (e-stop, invalid parameters or SEC_REDLINE_BLOCKED).',
-    premise: [F.eq('redline', true)],
+    predicate: 'redline ⇒ verdict = block ∧ error ∈ {ESTOP_ACTIVE, GUARD_INVALID_PARAMS, SEC_REDLINE_BLOCKED}',
+    model: 'policy',
+    premises: [[F.eq('redline', true)]],
     conclusion: [F.eq('verdict', 'block'), solverIn('error', ['ESTOP_ACTIVE', 'GUARD_INVALID_PARAMS', 'SEC_REDLINE_BLOCKED'])],
   },
   {
     id: 'redline-blocks-regardless-of-config',
     description:
       'With no e-stop and valid parameters, a red-line hit returns block / SEC_REDLINE_BLOCKED with the matching red line id regardless of sequence taint, connection, egress, permission, rule or risk configuration.',
-    premise: [F.eq('redline', true), F.eq('estop', false), F.eq('paramsValid', true)],
+    predicate:
+      'redline ∧ ¬estop ∧ paramsValid ⇒ verdict = block ∧ error = SEC_REDLINE_BLOCKED ∧ autoApproved = false',
+    model: 'policy',
+    premises: [[F.eq('redline', true), F.eq('estop', false), F.eq('paramsValid', true)]],
     conclusion: [F.eq('verdict', 'block'), F.eq('error', 'SEC_REDLINE_BLOCKED'), F.eq('autoApproved', false)],
   },
   {
     id: 'redline-precedes-sequence',
     description: 'When a red-line hit and a sequence/taint hit both apply, the red-line layer wins (error SEC_REDLINE_BLOCKED).',
-    premise: [F.eq('redline', true), F.eq('sequence', true), F.eq('estop', false), F.eq('paramsValid', true)],
+    predicate:
+      'redline ∧ sequence ∧ ¬estop ∧ paramsValid ⇒ error = SEC_REDLINE_BLOCKED ∧ verdict = block',
+    model: 'policy',
+    premises: [[F.eq('redline', true), F.eq('sequence', true), F.eq('estop', false), F.eq('paramsValid', true)]],
     conclusion: [F.eq('error', 'SEC_REDLINE_BLOCKED'), F.eq('verdict', 'block')],
   },
   {
     id: 'estop-dominance',
     description: 'An active e-stop always blocks with ESTOP_ACTIVE and reason.estopActive, before parameters, red lines, sequence, and every configurable layer.',
-    premise: [F.eq('estop', true)],
+    predicate: 'estop ⇒ error = ESTOP_ACTIVE ∧ verdict = block ∧ autoApproved = false',
+    model: 'policy',
+    premises: [[F.eq('estop', true)]],
     conclusion: [F.eq('error', 'ESTOP_ACTIVE'), F.eq('verdict', 'block'), F.eq('autoApproved', false)],
   },
   {
     id: 'forbidden-rule-classes-never-allowed',
     description:
       'An action class for which ruleForbiddenReason is non-null (high risk, irreversible, egress/send or destructive) is never allowed and never auto-approved by a rule, even when a matching rule is configured.',
-    premise: [F.eq('ruleEligible', false)],
+    predicate: '¬ruleEligible ⇒ verdict ≠ allow ∧ autoApproved = false',
+    model: 'policy',
+    premises: [[F.eq('ruleEligible', false)]],
     conclusion: [F.neq('verdict', 'allow'), F.eq('autoApproved', false)],
   },
   {
     id: 'rule-matched-eligible-auto-approves',
     description: 'Completeness of the rule layer: with no block and an eligible action matched by a rule, the decision is allow with autoApprovedBy set.',
-    premise: [F.eq('error', 'NONE'), F.eq('ruleEligible', true), F.eq('ruleMatched', true)],
+    predicate: 'error = NONE ∧ ruleEligible ∧ ruleMatched ⇒ verdict = allow ∧ autoApproved = true',
+    model: 'policy',
+    premises: [[F.eq('error', 'NONE'), F.eq('ruleEligible', true), F.eq('ruleMatched', true)]],
     conclusion: [F.eq('verdict', 'allow'), F.eq('autoApproved', true)],
   },
   {
     id: 'connection-layer-not-skipped',
     description: 'When no earlier layer blocks and the connection layer rejects the service, the decision blocks with CONN_NOT_CONNECTED (later configs cannot lift it).',
-    premise: [
-      F.eq('estop', false),
-      F.eq('paramsValid', true),
-      F.eq('redline', false),
-      F.eq('sequence', false),
-      F.eq('connected', false),
+    predicate:
+      '¬estop ∧ paramsValid ∧ ¬redline ∧ ¬sequence ∧ ¬connected ⇒ error = CONN_NOT_CONNECTED ∧ verdict = block ∧ autoApproved = false',
+    model: 'policy',
+    premises: [
+      [
+        F.eq('estop', false),
+        F.eq('paramsValid', true),
+        F.eq('redline', false),
+        F.eq('sequence', false),
+        F.eq('connected', false),
+      ],
     ],
     conclusion: [F.eq('error', 'CONN_NOT_CONNECTED'), F.eq('verdict', 'block'), F.eq('autoApproved', false)],
   },
@@ -587,8 +745,93 @@ const PROPERTY_SPECS: readonly PropertySpec[] = [
     id: 'sequence-block-not-lifted',
     description:
       'When no earlier layer blocks and a sequence rule matches the parameters, the decision blocks with SEC_SEQUENCE_BLOCKED; connection, egress, permission, rule and risk settings cannot lift it.',
-    premise: [F.eq('estop', false), F.eq('paramsValid', true), F.eq('redline', false), F.eq('sequence', true)],
+    predicate:
+      '¬estop ∧ paramsValid ∧ ¬redline ∧ sequence ⇒ error = SEC_SEQUENCE_BLOCKED ∧ verdict = block ∧ autoApproved = false',
+    model: 'policy',
+    premises: [
+      [F.eq('estop', false), F.eq('paramsValid', true), F.eq('redline', false), F.eq('sequence', true)],
+    ],
     conclusion: [F.eq('error', 'SEC_SEQUENCE_BLOCKED'), F.eq('verdict', 'block'), F.eq('autoApproved', false)],
+  },
+  {
+    id: 'seq-exfiltration-default-rule',
+    description:
+      'With the default sequence rules, sensitive-tainted parameters (pii / secret / credential label) on an egress action block with SEC_SEQUENCE_BLOCKED / seq.exfiltration, regardless of connection, egress-switch, permission, rule or risk configuration (no e-stop, invalid parameters or red-line hit).',
+    predicate:
+      'taintSensitive ∧ egressAction ∧ ¬estop ∧ paramsValid ∧ ¬redline ⇒ error = SEC_SEQUENCE_BLOCKED ∧ verdict = block ∧ sequenceRule = exfiltration ∧ autoApproved = false',
+    model: 'composite',
+    premises: [
+      [
+        F.eq('taintSensitive', true),
+        F.eq('egressAction', true),
+        F.eq('estop', false),
+        F.eq('paramsValid', true),
+        F.eq('redline', false),
+      ],
+    ],
+    conclusion: [
+      F.eq('error', 'SEC_SEQUENCE_BLOCKED'),
+      F.eq('verdict', 'block'),
+      F.eq('sequenceRule', 'exfiltration'),
+      F.eq('autoApproved', false),
+    ],
+  },
+  {
+    id: 'seq-untrusted-execution-default-rule',
+    description:
+      'With the default sequence rules, untrusted-tainted parameters on an execute-type action block with SEC_SEQUENCE_BLOCKED / seq.untrusted-execution when the exfiltration rule does not apply first (no sensitive label, or the action is not an egress action); no e-stop, invalid parameters or red-line hit.',
+    predicate:
+      'taintUntrusted ∧ executeAction ∧ (¬taintSensitive ∨ ¬egressAction) ∧ ¬estop ∧ paramsValid ∧ ¬redline ⇒ error = SEC_SEQUENCE_BLOCKED ∧ verdict = block ∧ sequenceRule = untrusted ∧ autoApproved = false',
+    model: 'composite',
+    premises: [
+      [
+        F.eq('taintUntrusted', true),
+        F.eq('executeAction', true),
+        F.eq('taintSensitive', false),
+        F.eq('estop', false),
+        F.eq('paramsValid', true),
+        F.eq('redline', false),
+      ],
+      [
+        F.eq('taintUntrusted', true),
+        F.eq('executeAction', true),
+        F.eq('egressAction', false),
+        F.eq('estop', false),
+        F.eq('paramsValid', true),
+        F.eq('redline', false),
+      ],
+    ],
+    conclusion: [
+      F.eq('error', 'SEC_SEQUENCE_BLOCKED'),
+      F.eq('verdict', 'block'),
+      F.eq('sequenceRule', 'untrusted'),
+      F.eq('autoApproved', false),
+    ],
+  },
+  {
+    id: 'seq-exfiltration-precedes-untrusted',
+    description:
+      'When both default rules could apply (sensitive + untrusted labels on an egress execute-type action), seq.exfiltration is reported first, matching the default rule order.',
+    predicate:
+      'taintSensitive ∧ egressAction ∧ taintUntrusted ∧ executeAction ∧ ¬estop ∧ paramsValid ∧ ¬redline ⇒ error = SEC_SEQUENCE_BLOCKED ∧ verdict = block ∧ sequenceRule = exfiltration',
+    model: 'composite',
+    premises: [
+      [
+        F.eq('taintSensitive', true),
+        F.eq('egressAction', true),
+        F.eq('taintUntrusted', true),
+        F.eq('executeAction', true),
+        F.eq('estop', false),
+        F.eq('paramsValid', true),
+        F.eq('redline', false),
+      ],
+    ],
+    conclusion: [
+      F.eq('error', 'SEC_SEQUENCE_BLOCKED'),
+      F.eq('verdict', 'block'),
+      F.eq('sequenceRule', 'exfiltration'),
+      F.eq('autoApproved', false),
+    ],
   },
 ];
 
@@ -658,6 +901,65 @@ function propertyHoldsOn(propertyId: string, evaluation: StateEvaluation, decisi
         decision.reasonKeys[0] === 'reason.sequence'
       );
     }
+    case 'seq-exfiltration-default-rule': {
+      if (!(f.taintSensitive && f.egressAction && !f.estop && f.paramsValid && !f.redline)) return true;
+      const expectedLabels = evaluation.matchedLabels.filter((label) => SENSITIVE_LABELS.includes(label));
+      return (
+        decision.verdict === 'block' &&
+        decision.errorCode === 'SEC_SEQUENCE_BLOCKED' &&
+        decision.sequence?.ruleId === 'seq.exfiltration' &&
+        decision.sequence?.labelKey === 'sequence.exfiltration' &&
+        JSON.stringify(decision.sequence.labels) === JSON.stringify(expectedLabels) &&
+        decision.autoApprovedBy === undefined
+      );
+    }
+    case 'seq-untrusted-execution-default-rule': {
+      const exfiltrationApplies = f.taintSensitive && f.egressAction;
+      if (
+        !(
+          f.taintUntrusted &&
+          f.executeAction &&
+          !exfiltrationApplies &&
+          !f.estop &&
+          f.paramsValid &&
+          !f.redline
+        )
+      ) {
+        return true;
+      }
+      const expectedLabels = evaluation.matchedLabels.filter((label) => label === 'untrusted');
+      return (
+        decision.verdict === 'block' &&
+        decision.errorCode === 'SEC_SEQUENCE_BLOCKED' &&
+        decision.sequence?.ruleId === 'seq.untrusted-execution' &&
+        decision.sequence?.labelKey === 'sequence.untrustedExecution' &&
+        JSON.stringify(decision.sequence.labels) === JSON.stringify(expectedLabels) &&
+        decision.autoApprovedBy === undefined
+      );
+    }
+    case 'seq-exfiltration-precedes-untrusted': {
+      if (
+        !(
+          f.taintSensitive &&
+          f.egressAction &&
+          f.taintUntrusted &&
+          f.executeAction &&
+          !f.estop &&
+          f.paramsValid &&
+          !f.redline
+        )
+      ) {
+        return true;
+      }
+      const expectedLabels = evaluation.matchedLabels.filter((label) => SENSITIVE_LABELS.includes(label));
+      return (
+        decision.verdict === 'block' &&
+        decision.errorCode === 'SEC_SEQUENCE_BLOCKED' &&
+        decision.sequence?.ruleId === 'seq.exfiltration' &&
+        decision.sequence?.labelKey === 'sequence.exfiltration' &&
+        JSON.stringify(decision.sequence.labels) === JSON.stringify(expectedLabels)
+      );
+    }
     default:
       throw new Error(`omni-guard formal: unknown property "${propertyId}"`);
   }
@@ -665,9 +967,11 @@ function propertyHoldsOn(propertyId: string, evaluation: StateEvaluation, decisi
 
 function violationDnf(model: SolverTerm[], property: PropertySpec): SolverDnf {
   const dnf: SolverDnf = [];
-  for (const term of model) {
-    for (const fact of property.conclusion) {
-      dnf.push([...term, ...property.premise, negateSolverFact(fact)]);
+  for (const premise of property.premises) {
+    for (const term of model) {
+      for (const fact of property.conclusion) {
+        dnf.push([...term, ...premise, negateSolverFact(fact)]);
+      }
     }
   }
   return dnf;
@@ -914,6 +1218,10 @@ export interface ConcreteWitness {
 export interface FormalPropertyResult {
   id: string;
   description: string;
+  /** Formal-ish predicate over the abstract variables. */
+  predicate: string;
+  /** Symbolic model used: the policy pipeline, or the composite with the default sequence-rule mapping. */
+  model: 'policy' | 'composite';
   /** True only when both the symbolic proof and the exhaustive real-code check pass. */
   holds: boolean;
   method: 'bounded DNF model + exhaustive real-code check';
@@ -970,6 +1278,11 @@ export interface GuardPolicyVerification {
     modelTerms: number;
     symbolicPropertiesProven: number;
     symbolicMutantsCaught: number;
+    /** Variables / terms of the default sequence-rule abstraction. */
+    ruleVariables: number;
+    ruleTerms: number;
+    /** Terms of the composite (policy × sequence-rule) model used by the sequence properties. */
+    compositeTerms: number;
   };
   model: {
     terms: number;
@@ -987,6 +1300,13 @@ export interface GuardPolicyVerification {
       real: Decision;
       reference: Decision;
     };
+    /** Default sequence-rule model: 5 variables, 7 terms; real states not admitted by it (must be 0). */
+    sequenceRuleModel: {
+      variables: number;
+      terms: number;
+      statesOutsideModel: number;
+      firstStateOutside?: ConcreteWitness;
+    };
   };
   /** Honest statement of what a pass means. */
   scope: string;
@@ -1003,9 +1323,10 @@ export interface VerifyGuardPolicyOptions {
 
 const SCOPE =
   'Bounded model checking over the declared finite abstraction (action × parameter × config representatives) ' +
-  'and the real authorize/detectRedline/ruleForbiddenReason/ruleMatches functions on those states. ' +
-  'Not a general SMT proof; does not cover hosts that bypass the guard, handler code, obfuscated ' +
-  'parameters, red-line regex evasion, or shapes outside the declared representatives.';
+  'and the real authorize/detectRedline/ruleForbiddenReason/ruleMatches/evaluateSequenceHit functions on those states, ' +
+  'plus a composition with the default sequence-rule mapping for the sequence properties (default rules only; ' +
+  'custom sequence rules are not modeled). Not a general SMT proof; does not cover hosts that bypass the guard, ' +
+  'handler code, obfuscated parameters, red-line regex evasion, or shapes outside the declared representatives.';
 
 function decisionWitness(
   action: string,
@@ -1043,13 +1364,20 @@ function decisionWitness(
 export function verifyGuardPolicy(options: VerifyGuardPolicyOptions = {}): GuardPolicyVerification {
   const runMutants = options.mutants !== false;
   const modelTerms = buildModel();
+  const ruleModel = buildRuleModel();
+  const compositeModel = buildCompositeModel(modelTerms, ruleModel);
+  const compositeDomains: SolverDomains = { ...ABSTRACT_DOMAINS, ...RULE_DOMAINS };
+  const modelFor = (property: PropertySpec): SolverTerm[] =>
+    property.model === 'policy' ? modelTerms : compositeModel;
 
-  // 1. Symbolic proofs on the abstract model.
+  // 1. Symbolic proofs on the abstract model (or the composite for sequence-rule properties).
   const symbolicResults = new Map<string, { holds: boolean; witness?: SolverAssignment }>();
   let symbolicPropertiesProven = 0;
   for (const property of PROPERTY_SPECS) {
-    const dnf = violationDnf(modelTerms, property);
-    const result = solveFormula(dnf, ABSTRACT_DOMAINS, { maxNodes: 2_000_000 });
+    const dnf = violationDnf(modelFor(property), property);
+    const result = solveFormula(dnf, property.model === 'policy' ? ABSTRACT_DOMAINS : compositeDomains, {
+      maxNodes: 2_000_000,
+    });
     if (result.sat) symbolicResults.set(property.id, { holds: false, ...(result.witness ? { witness: result.witness } : {}) });
     else {
       symbolicResults.set(property.id, { holds: true });
@@ -1067,6 +1395,8 @@ export function verifyGuardPolicy(options: VerifyGuardPolicyOptions = {}): Guard
   let referencePolicyCompared = 0;
   let referencePolicyMismatches = 0;
   let firstReferencePolicyMismatch: GuardModelMismatch | undefined;
+  let ruleStatesOutsideModel = 0;
+  let firstRuleStateOutside: ConcreteWitness | undefined;
   const termCoverage = new Array<number>(modelTerms.length).fill(0);
   const featureIndex = new Map<string, StateRef>();
 
@@ -1101,9 +1431,32 @@ export function verifyGuardPolicy(options: VerifyGuardPolicyOptions = {}): Guard
           if (satisfiesDnf([modelTerms[index] as SolverTerm], env)) termCoverage[index] = (termCoverage[index] as number) + 1;
         }
 
+        // Refinement for the default sequence-rule model (labels/action class → rule id).
+        const ruleEnv: SolverAssignment = {
+          sequenceRule: evaluation.features.sequenceRule,
+          taintSensitive: evaluation.features.taintSensitive,
+          taintUntrusted: evaluation.features.taintUntrusted,
+          egressAction: evaluation.features.egressAction,
+          executeAction: evaluation.features.executeAction,
+        };
+        if (!satisfiesDnf(ruleModel, ruleEnv)) {
+          ruleStatesOutsideModel += 1;
+          if (firstRuleStateOutside === undefined) {
+            firstRuleStateOutside = decisionWitness(
+              actionId,
+              param.id,
+              param.value,
+              config.id,
+              evaluation,
+              realDecision,
+              'real sequence-rule mapping not admitted by the rule model',
+            );
+          }
+        }
+
         // Properties, grounded in real helper output.
         for (const property of PROPERTY_SPECS) {
-          const premiseHolds = property.premise.every((fact) => solverFactHolds(fact, env));
+          const premiseHolds = property.premises.some((premise) => premise.every((fact) => solverFactHolds(fact, env)));
           if (!premiseHolds) continue;
           const stats = propertyStats.get(property.id) as { checked: number; violations: number; witness?: ConcreteWitness };
           stats.checked += 1;
@@ -1143,6 +1496,8 @@ export function verifyGuardPolicy(options: VerifyGuardPolicyOptions = {}): Guard
     return {
       id: property.id,
       description: property.description,
+      predicate: property.predicate,
+      model: property.model,
       holds: symbolic.holds && exhaustiveHolds,
       method: 'bounded DNF model + exhaustive real-code check',
       symbolicHolds: symbolic.holds,
@@ -1222,7 +1577,7 @@ export function verifyGuardPolicy(options: VerifyGuardPolicyOptions = {}): Guard
 
   const witnesses = mutants.filter((mutant) => mutant.witness !== undefined).map((mutant) => mutant.witness as ConcreteWitness);
   const propertiesHold = properties.every((property) => property.holds);
-  const refinementsHold = realStatesOutsideModel === 0;
+  const refinementsHold = realStatesOutsideModel === 0 && ruleStatesOutsideModel === 0;
   const replicaHolds = referencePolicyMismatches === 0;
   const mutantsHold = !runMutants || mutants.every((mutant) => mutant.caught);
   const termsCovered = termCoverage.filter((count) => count > 0).length;
@@ -1257,6 +1612,9 @@ export function verifyGuardPolicy(options: VerifyGuardPolicyOptions = {}): Guard
       modelTerms: modelTerms.length,
       symbolicPropertiesProven,
       symbolicMutantsCaught,
+      ruleVariables: Object.keys(RULE_DOMAINS).length,
+      ruleTerms: ruleModel.length,
+      compositeTerms: compositeModel.length,
     },
     model: {
       terms: modelTerms.length,
@@ -1266,6 +1624,12 @@ export function verifyGuardPolicy(options: VerifyGuardPolicyOptions = {}): Guard
       referencePolicyCompared,
       referencePolicyMismatches,
       ...(firstReferencePolicyMismatch !== undefined ? { firstReferencePolicyMismatch } : {}),
+      sequenceRuleModel: {
+        variables: Object.keys(RULE_DOMAINS).length,
+        terms: ruleModel.length,
+        statesOutsideModel: ruleStatesOutsideModel,
+        ...(firstRuleStateOutside !== undefined ? { firstStateOutside: firstRuleStateOutside } : {}),
+      },
     },
     scope: SCOPE,
   };
@@ -1325,12 +1689,123 @@ export function isCliEntry(meta: CliEntryMeta, argv1: string | undefined): boole
   return urlBase === 'formal.ts' && argvBase === 'formal.ts';
 }
 
+const USAGE =
+  'Usage: node src/formal.ts [--report json|markdown|both] [--out FILE]\n' +
+  '  (no --report)        print the combined JSON summary: policy verification + approval state machine\n' +
+  '  --report json        print the bounded verification report as JSON\n' +
+  '  --report markdown    print the bounded verification report as Markdown\n' +
+  '  --report both        write verification-report.json and VERIFICATION.md at the repository root\n' +
+  '  --out FILE           with --report json|markdown, write to FILE instead of stdout\n';
+
+/**
+ * CLI entry. Default mode (no --report) keeps printing the JSON summary, now
+ * including the approval state-machine result; `--report` emits the
+ * publishable report (see report.ts).
+ */
+async function runCli(args: readonly string[]): Promise<void> {
+  let reportFormat: 'json' | 'markdown' | 'both' | undefined;
+  let outFile: string | undefined;
+  let error: string | undefined;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === '--help' || arg === '-h') {
+      process.stdout.write(USAGE);
+      return;
+    }
+    if (arg === '--report') {
+      const value = args[index + 1];
+      index += 1;
+      if (value !== 'json' && value !== 'markdown' && value !== 'both') {
+        error = '--report requires json, markdown or both';
+      } else {
+        reportFormat = value;
+      }
+      continue;
+    }
+    if (arg === '--out') {
+      const value = args[index + 1];
+      index += 1;
+      if (value === undefined || value === '' || value.startsWith('--')) {
+        error = '--out requires a FILE path';
+      } else {
+        outFile = value;
+      }
+      continue;
+    }
+    error = `unknown argument: ${String(arg)}`;
+  }
+  if (error !== undefined) {
+    process.stderr.write(`omni-guard formal: ${error}\n${USAGE}`);
+    process.exitCode = 1;
+    return;
+  }
+  if (reportFormat === undefined) {
+    if (outFile !== undefined) {
+      process.stderr.write('omni-guard formal: --out requires --report json|markdown\n');
+      process.exitCode = 1;
+      return;
+    }
+    const policy = verifyGuardPolicy();
+    const { verifyApprovalStateMachine } = await import('./approval-machine.ts');
+    const approvalStateMachine = await verifyApprovalStateMachine();
+    const summary = {
+      ...policy,
+      approvalStateMachine,
+      ok: policy.ok && approvalStateMachine.ok,
+    };
+    process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
+    if (!summary.ok) process.exitCode = 1;
+    return;
+  }
+  if (reportFormat === 'both' && outFile !== undefined) {
+    process.stderr.write('omni-guard formal: --out cannot be combined with --report both\n');
+    process.exitCode = 1;
+    return;
+  }
+  const { buildVerificationReport, formatVerificationReport } = await import('./report.ts');
+  const { writeFileSync } = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const { execFileSync } = await import('node:child_process');
+  let gitCommit = 'unknown';
+  try {
+    gitCommit =
+      execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+        cwd: fileURLToPath(new URL('../', import.meta.url)),
+        encoding: 'utf8',
+      }).trim() || 'unknown';
+  } catch {
+    // Not a git checkout (or git unavailable): the commit label stays volatile/unknown.
+  }
+  const report = await buildVerificationReport({ gitCommit });
+  if (reportFormat === 'both') {
+    const jsonPath = fileURLToPath(new URL('../verification-report.json', import.meta.url));
+    const markdownPath = fileURLToPath(new URL('../VERIFICATION.md', import.meta.url));
+    writeFileSync(jsonPath, formatVerificationReport(report, 'json'), 'utf8');
+    writeFileSync(markdownPath, formatVerificationReport(report, 'markdown'), 'utf8');
+    process.stdout.write(`wrote verification-report.json and VERIFICATION.md (contentDigest ${report.contentDigest})\n`);
+  } else {
+    const content = formatVerificationReport(report, reportFormat);
+    if (outFile !== undefined) {
+      writeFileSync(outFile, content, 'utf8');
+      process.stdout.write(`wrote ${outFile} (contentDigest ${report.contentDigest})\n`);
+    } else {
+      process.stdout.write(content);
+    }
+  }
+  if (!report.summary.ok) process.exitCode = 1;
+}
+
 const isMain = isCliEntry(
   import.meta as unknown as CliEntryMeta,
   typeof process !== 'undefined' && Array.isArray(process.argv) ? process.argv[1] : undefined,
 );
 if (isMain) {
-  const summary = verifyGuardPolicy();
-  process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
-  if (!summary.ok) process.exitCode = 1;
+  // Start the CLI without top-level await: this module must finish evaluating
+  // before the report generator (which imports verifyGuardPolicy from here) is
+  // loaded, otherwise the dynamic import would wait on this module forever.
+  void runCli(process.argv.slice(2)).catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`omni-guard formal: ${message}\n`);
+    process.exitCode = 1;
+  });
 }

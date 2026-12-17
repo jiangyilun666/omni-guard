@@ -201,7 +201,7 @@ export interface AuditVerdict {
   ok: boolean;
   checked: number;
   brokenAtSeq?: number;
-  reason?: 'hash-mismatch' | 'prev-mismatch' | 'sequence-gap';
+  reason?: 'hash-mismatch' | 'prev-mismatch' | 'sequence-gap' | 'id-mismatch';
 }
 
 /** Per-call context. These fields only affect audit labels, never policy. */

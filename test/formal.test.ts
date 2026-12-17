@@ -128,10 +128,15 @@ test('solver: solveFormula finds witnesses over declared finite domains and repo
 const REQUIRED_PROPERTIES = [
   'redline-blocks',
   'redline-blocks-regardless-of-config',
+  'redline-precedes-sequence',
   'estop-dominance',
   'forbidden-rule-classes-never-allowed',
+  'rule-matched-eligible-auto-approves',
   'connection-layer-not-skipped',
   'sequence-block-not-lifted',
+  'seq-exfiltration-default-rule',
+  'seq-untrusted-execution-default-rule',
+  'seq-exfiltration-precedes-untrusted',
 ];
 
 test('verifyGuardPolicy: all bounded properties hold on the real policy and every mutant has a concrete witness', () => {
@@ -159,7 +164,7 @@ test('verifyGuardPolicy: all bounded properties hold on the real policy and ever
   assert.equal(result.ok, true);
 
   // Properties: symbolic proof + exhaustive real-code check, no violations.
-  assert.equal(result.properties.length, 8);
+  assert.equal(result.properties.length, 11);
   for (const id of REQUIRED_PROPERTIES) {
     assert.ok(result.properties.some((property) => property.id === id), `missing property ${id}`);
   }
@@ -169,20 +174,32 @@ test('verifyGuardPolicy: all bounded properties hold on the real policy and ever
     assert.equal(property.exhaustiveHolds, true, property.id);
     assert.equal(property.violations, 0, property.id);
     assert.ok(property.checkedStates > 0, property.id);
+    assert.ok(property.predicate.length > 0, property.id);
     assert.equal(property.symbolicWitness, undefined, property.id);
     assert.equal(property.exhaustiveWitness, undefined, property.id);
   }
+  // The three default sequence-rule properties use the composed (policy × rule) model.
+  const sequenceProperties = result.properties.filter((property) => property.model === 'composite');
+  assert.deepEqual(
+    sequenceProperties.map((property) => property.id),
+    ['seq-exfiltration-default-rule', 'seq-untrusted-execution-default-rule', 'seq-exfiltration-precedes-untrusted'],
+  );
+  assert.equal(result.properties.filter((property) => property.model === 'policy').length, 8);
   assert.equal(result.solver.variables, 13);
   assert.equal(result.solver.modelTerms, 13);
-  assert.equal(result.solver.symbolicPropertiesProven, 8);
+  assert.equal(result.solver.symbolicPropertiesProven, 11);
   assert.equal(result.solver.symbolicMutantsCaught, 5);
+  assert.equal(result.solver.ruleVariables, 5);
+  assert.equal(result.solver.ruleTerms, 7);
+  assert.equal(result.solver.compositeTerms, 91);
 
-  // Model: all real states are admitted by the abstraction; 12 of 13 over-approximating terms are realizable.
+  // Model: all real states are admitted by the abstractions; 12 of 13 over-approximating terms are realizable.
   assert.equal(result.model.realStatesOutsideModel, 0);
   assert.equal(result.model.terms, 13);
   assert.equal(result.model.termsCovered, 12);
   assert.equal(result.model.referencePolicyCompared, 92_160);
   assert.equal(result.model.referencePolicyMismatches, 0);
+  assert.deepEqual(result.model.sequenceRuleModel, { variables: 5, terms: 7, statesOutsideModel: 0 });
   assert.match(result.scope, /Bounded model checking/);
   assert.match(result.scope, /Not a general SMT proof/);
 
@@ -281,11 +298,22 @@ test('isCliEntry: import.meta.main wins; without it, argv[1] is compared with th
 test('formal CLI: node src/formal.ts prints the JSON summary; importing the module does not run the CLI', () => {
   const repoRoot = fileURLToPath(new URL('../', import.meta.url));
   const stdout = execFileSync(process.execPath, ['src/formal.ts'], { cwd: repoRoot, encoding: 'utf8' });
-  const parsed = JSON.parse(stdout) as { ok: boolean; checkedStates: number; properties: unknown[]; witnesses: unknown[] };
+  const parsed = JSON.parse(stdout) as {
+    ok: boolean;
+    checkedStates: number;
+    properties: unknown[];
+    witnesses: unknown[];
+    approvalStateMachine: { ok: boolean; sequencesChecked: number; transitionsChecked: number; invariants: unknown[] };
+  };
   assert.equal(parsed.ok, true);
   assert.equal(parsed.checkedStates, 92_160);
-  assert.equal(parsed.properties.length, 8);
+  assert.equal(parsed.properties.length, 11);
   assert.equal(parsed.witnesses.length, 6);
+  // The default summary now includes the approval state-machine result.
+  assert.equal(parsed.approvalStateMachine.ok, true);
+  assert.equal(parsed.approvalStateMachine.sequencesChecked, 11_296);
+  assert.equal(parsed.approvalStateMachine.transitionsChecked, 45_184);
+  assert.equal(parsed.approvalStateMachine.invariants.length, 8);
 
   // Importing the module directly must be side-effect free: exactly the probe's line,
   // no JSON summary and no exit code change from the module.
@@ -312,5 +340,5 @@ test('verifyGuardPolicy: a property-only pass ({ mutants: false }) still verifie
   assert.deepEqual(result.mutants, []);
   assert.deepEqual(result.witnesses, []);
   assert.equal(result.solver.symbolicMutantsCaught, 0);
-  assert.equal(result.solver.symbolicPropertiesProven, 8);
+  assert.equal(result.solver.symbolicPropertiesProven, 11);
 });

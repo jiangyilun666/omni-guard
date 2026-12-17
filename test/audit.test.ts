@@ -4,6 +4,7 @@ import {
   GENESIS_HASH,
   appendGuardEvent,
   auditRoot,
+  guardEventHash,
   maskParams,
   verifyGuardAudit,
   type GuardAuditEvent,
@@ -150,4 +151,53 @@ test('verifyGuardAudit detects edits, deletions, reorders, duplicates and malfor
   // A re-hashed event hashes fine on its own but breaks the next event's prevHash.
   const truncated = [clone()[0]!];
   assert.equal(verifyGuardAudit(truncated).ok, true); // dropping the tail is not detectable without external anchoring
+});
+
+test('verifyGuardAudit: event ids must be evt-<seq padded to 6 digits>, else id-mismatch (0.3.0)', () => {
+  let chain: GuardAuditEvent[] = [];
+  for (let i = 0; i < 3; i += 1) {
+    chain = [
+      ...chain,
+      appendGuardEvent(chain, { ...base, action: 'calendar.create', service: 'calendar', resource: `event-${i}`, params: { i }, ts: 1000 + i }),
+    ];
+  }
+  assert.deepEqual(
+    chain.map((event) => event.id),
+    ['evt-000001', 'evt-000002', 'evt-000003'],
+  );
+  assert.equal(verifyGuardAudit(chain).ok, true);
+  const clone = (): GuardAuditEvent[] => JSON.parse(JSON.stringify(chain)) as GuardAuditEvent[];
+
+  // Editing an id in the middle: the hash does not cover `id`, so this is caught only by the id check.
+  const editedId = clone();
+  editedId[1] = { ...editedId[1]!, id: 'evt-000009' };
+  assert.deepEqual(verifyGuardAudit(editedId), { ok: false, checked: 1, brokenAtSeq: 2, reason: 'id-mismatch' });
+
+  // Recomputing the hash does not rescue a wrong id (id is not part of the hashed payload).
+  const rehashedId = clone();
+  const wrongId = { ...rehashedId[1]!, id: 'evt-000009' };
+  wrongId.hash = guardEventHash(wrongId);
+  rehashedId[1] = wrongId;
+  assert.equal(verifyGuardAudit(rehashedId).reason, 'id-mismatch');
+
+  const firstId = clone();
+  firstId[0] = { ...firstId[0]!, id: 'evt-000000' };
+  assert.deepEqual(verifyGuardAudit(firstId), { ok: false, checked: 0, brokenAtSeq: 1, reason: 'id-mismatch' });
+
+  const missingId = clone();
+  const noId = { ...missingId[1]! } as Partial<GuardAuditEvent>;
+  delete noId.id;
+  missingId[1] = noId as GuardAuditEvent;
+  assert.deepEqual(verifyGuardAudit(missingId), { ok: false, checked: 1, brokenAtSeq: 2, reason: 'id-mismatch' });
+
+  const unpadded = clone();
+  unpadded[0] = { ...unpadded[0]!, id: 'evt-1' };
+  assert.equal(verifyGuardAudit(unpadded).reason, 'id-mismatch');
+
+  // Seq and id are checked in that order: a deleted first event is a sequence gap, not an id mismatch.
+  const deletedFirst = clone().slice(1);
+  assert.equal(verifyGuardAudit(deletedFirst).reason, 'sequence-gap');
+
+  // A valid JSON round-trip and a valid chain continued from a seed still verify with the id rule.
+  assert.equal(verifyGuardAudit(JSON.parse(JSON.stringify(chain)) as GuardAuditEvent[]).ok, true);
 });

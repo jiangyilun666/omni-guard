@@ -3,6 +3,107 @@
 All notable changes to omni-guard. Versions are **preview** releases; the API
 and formats may change before 1.0. This project is not third-party audited.
 
+## 0.3.0 — 2026-12-17 (preview)
+
+### Added
+
+- **Publishable bounded verification report** (`src/report.ts`,
+  `test/report.test.ts`, `VERIFICATION.md`, `verification-report.json`,
+  `npm run formal:report`):
+  - `buildVerificationReport(options?)`, `generateVerificationReport({ format })`
+    (async, replays the real async guard), `formatVerificationReport(report,
+    'json' | 'markdown')`, `computeVerificationReportDigest(report)`,
+    `REPORT_SCHEMA_VERSION`, `REPORT_VOLATILE_FIELDS`.
+  - JSON report: tool version, report schema version, declared domain and
+    dimensions, method, property statements + formal-ish predicates + results,
+    mutant/falsification table with concrete witnesses, approval state-machine
+    results, assumptions, out-of-scope items, limits, reproduction commands,
+    environment.
+  - `contentDigest = sha256Hex(canonicalJson(report without { generatedAt,
+    nodeVersion, gitCommit, contentDigest }))`. Only those three environment
+    fields are volatile. `test/report.test.ts` regenerates the non-volatile
+    content with the committed volatile values and asserts the committed JSON,
+    Markdown and digest match exactly (drift fails CI).
+  - CLI: `node src/formal.ts --report json|markdown [--out FILE]` and
+    `--report both` (writes `verification-report.json` and `VERIFICATION.md` at
+    the repo root). `npm run formal` keeps printing the JSON summary and now
+    includes `approvalStateMachine` plus the combined `ok`.
+  - `VERIFICATION.md` + `verification-report.json` committed at the repository
+    root; both are explicitly a **bounded verification report, not a universal
+    proof**.
+- **Extended bounded policy verification** (`src/formal.ts`,
+  `test/formal.test.ts`): 11 properties (8 policy + 3 default sequence-rule
+  properties), a 5-variable / 7-term default sequence-rule abstraction
+  (`seq.exfiltration` / `seq.untrusted-execution` / none) composed with the
+  policy abstraction (91 composite terms), and refinement of the real tracker +
+  default rules into that model (0 states outside). New properties:
+  `seq-exfiltration-default-rule`, `seq-untrusted-execution-default-rule`,
+  `seq-exfiltration-precedes-untrusted`. Each property now carries a
+  formal-ish `predicate` and its symbolic `model` (`policy` | `composite`).
+  Custom sequence rules are not modeled symbolically.
+- **Bounded approval state-machine verification over the REAL `createGuard`**
+  (`src/approval-machine.ts`, `test/approval-machine.test.ts`): exhaustive
+  replay of 11,296 operation sequences of length 4 (10^4 over an
+  `email-approval` alphabet + 6^4 over a `catalog-redline` alphabet) =
+  45,184 transitions, against fresh real guards with a recording handler, an
+  injectable clock and a real audit chain. Eight invariants are checked after
+  every transition (45,184 checks each, 0 violations): handler authorization,
+  at most one invocation per approvalId, refused/pending/denied/expired/
+  changed-params/replayed operations never invoke the handler,
+  handler-parameters fingerprint equals the approved/requested fingerprint,
+  execute consumes the approval on success and failure while a blocked execute
+  leaves it unconsumed, replayed execute is refused with `APPR_ALREADY_USED`,
+  the audit chain verifies after every step, and the executed audit event
+  matches the invocation. Exercise coverage is reported for every protected
+  path (allow, approved execution, handler failure, pending/denied/expired/
+  changed-params/replayed/missing-approval refusals, execute-time e-stop /
+  sequence / red-line re-check blocks, tainted/red-line/e-stop blocked calls).
+  The red-line re-check uses a host-supplied mutable `ActionCatalog` wrapper
+  that swaps one action definition between call and execute. Two broken-guard
+  negative controls (refused execute still runs the handler; successful
+  execute runs the handler twice) must be caught with witness details.
+- **`verifyGuardAudit` event-id check** (`src/audit.ts`, §5 of the round-2
+  contract): every event's `id` must equal `evt-` + `seq` zero-padded to six
+  digits; otherwise verification returns `reason: 'id-mismatch'` (added to
+  `AuditVerdict.reason`). The hash does not cover `id`, so this check is
+  explicit. Unknown event members are not rejected by `verifyGuardAudit` in
+  0.3.0 (the port in omni-receipt adds strict rejection for v2 only).
+- `OMNI_GUARD_VERSION` constant (`src/version.ts`), asserted equal to
+  `package.json` by the report test.
+- README link to the sibling demo repo `omni-evidence-demo`.
+
+### Changed
+
+- Package version `0.3.0`; `npm run formal:report` script added.
+- `src/index.ts` exports `approval-machine.ts`, `report.ts` and `version.ts`.
+- `verifyGuardPolicy` keeps its synchronous signature and the existing
+  `{ mutants: false }` option; the approval state machine is a separate async
+  `verifyApprovalStateMachine()` and is included in the CLI summary and the
+  report.
+- The CLI starts its async work without top-level await so the report
+  generator can import `verifyGuardPolicy` from `formal.ts` without a module
+  cycle deadlock; `isCliEntry` behavior is unchanged.
+- CI adds a step running `node src/formal.ts > /dev/null` in addition to
+  `node --test`.
+- README, SPEC (new §18–§19; §11.4/§17 updated) and SECURITY updated.
+- Test suite: 71 → 75 test cases (new `approval-machine` and `report` test
+  files, plus the audit id-mismatch test).
+
+### Fixed
+
+- `verifyGuardAudit` now catches an edited, missing or unpadded event `id`
+  (`id-mismatch`) that the hash alone cannot detect. Existing chains and
+  fixtures created with `appendGuardEvent`/`createGuard` keep valid ids
+  (`evt-000001`, ...) and remain valid; the hash format is unchanged from
+  0.2.0.
+
+### Notes
+
+- The verification report and all verifiers are bounded: 92,160 policy states,
+  11,296 state-machine sequences, declared representatives/alphabets only. They
+  are not a universal proof and not a third-party audit. `0.3.0` remains a
+  preview.
+
 ## 0.2.0 — 2026-12-17 (preview)
 
 ### Added

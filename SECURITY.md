@@ -4,7 +4,7 @@
 
 - **Reporting:** use GitHub **Security → Advisories → Report a vulnerability** on this repository
   (private vulnerability reporting). Do not put exploit details in a public issue.
-- **Version:** `0.2.x` is a preview and has **not** had a third-party security audit. Do not rely
+- **Version:** `0.3.x` is a preview and has **not** had a third-party security audit. Do not rely
   on it as your only control for destructive, regulated or high-value actions without independent
   review.
 
@@ -60,21 +60,36 @@ the real security boundary.
   recorded on call/execute audit events; the guard does not verify that the id is meaningful.
   Trust in an evidence id depends on the host, the receipt/signature layer and where the audit
   root is anchored.
-- **The formal verifier is bounded (0.2.0).** `verifyGuardPolicy` / `npm run formal` checks the
-  listed properties over a declared finite abstraction (20 actions × 16 parameter
-  representatives × 288 configurations = 92,160 states) against the real policy helpers. It is not
-  a general SMT proof and does not cover arbitrary catalogs, shapes, handler code, host bypasses,
-  obfuscated parameters or red-line regex evasion. The mutant negative controls use a reference
-  pipeline that is compared with the real `authorize` on the same domain; they demonstrate
-  non-vacuity inside the domain, not that the domain is exhaustive.
+- **The formal verifier and the verification report are bounded (0.2.0 / 0.3.0).**
+  `verifyGuardPolicy`, `verifyApprovalStateMachine`, `npm run formal`, `VERIFICATION.md` and
+  `verification-report.json` check the listed properties over declared finite domains (20 actions
+  × 16 parameter representatives × 288 configurations = 92,160 policy states; 11,296 operation
+  sequences × 4 steps = 45,184 transitions) against the real policy helpers and the real
+  `createGuard`. This is bounded model checking, not a general SMT proof or a universal proof; it
+  does not cover arbitrary catalogs, rule sets, custom sequence rules (only the default sequence
+  rules are modeled symbolically), shapes, hosts, handler code, concurrency, persistence or
+  red-line regex evasion. The policy mutant controls use a reference pipeline compared with the
+  real `authorize`; the state machine uses a recording stub handler and, for the red-line
+  re-check, a host-supplied mutable catalog wrapper. Passing demonstrates non-vacuity and
+  agreement inside the declared bounds, not that the bounds are exhaustive. The report's
+  `contentDigest` excludes only `generatedAt`, `nodeVersion`, `gitCommit` and `contentDigest`;
+  it is an integrity checksum for the report content, not a signature.
+- **Event ids are checked separately from the hash (0.3.0).** `verifyGuardAudit` reports
+  `id-mismatch` when an event `id` is not `evt-` + seq padded to six digits. `id` is not part of
+  the hashed payload, so an attacker who can rewrite the chain can still recompute a fresh valid
+  chain (including ids); the check detects edited/removed ids in an otherwise unchanged chain only.
+  Unknown event members are ignored by `verifyGuardAudit`; persistence and external anchoring
+  remain the host's job.
 
 Reports most useful to us: a way through the documented policy order (e.g. a rule or permission
 lifting a red line, or a sequence hit lifted by an approval or later layer), an approval executing
 parameters that do not fingerprint to the approved snapshot, replay of a consumed or expired
 approval, a blocked/invalid call still invoking a handler, a secret listed in `SPEC.md` §11.2
 surviving `maskParams` or appearing in a preview, an event without `evidenceId` whose hash differs
-from the 0.1.0 algorithm (or an `evidenceId` that is not covered by the hash), or a chain edit
-that `verifyGuardAudit` accepts. Environment limitations already listed above (direct in-process
-access, host-authenticated approval paths, unrecognised secret formats, obfuscated shell,
-filesystem symlinks, heuristic taint, bounded verification) are outside the scope of this
-library.
+from the 0.1.0 algorithm (or an `evidenceId` that is not covered by the hash), a chain edit that
+`verifyGuardAudit` accepts (including an edited event id that is not reported as `id-mismatch`),
+a false claim in `VERIFICATION.md`/`verification-report.json` beyond its declared bounds, or a
+committed report that the freshness test accepts while not matching regeneration. Environment
+limitations already listed above (direct in-process access, host-authenticated approval paths,
+unrecognised secret formats, obfuscated shell, filesystem symlinks, heuristic taint, bounded
+verification) are outside the scope of this library.
