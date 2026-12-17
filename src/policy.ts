@@ -4,18 +4,21 @@
  * Adapted from Omni / omni-trust `src/kernel.ts` (Apache-2.0). Composition
  * order is the spec and is asserted by tests:
  *
- *   e-stop > red line > connection > egress switch > permission
- *          > auto-approval rule > risk level
+ *   e-stop > parameters > red line > sequence/taint > connection
+ *          > egress switch > permission > auto-approval rule > risk level
  *
  * Differences from the omni-trust kernel are deliberate and listed in
  * README.md / SPEC.md: `confirm` and `approve` both raise an approval request
  * through the guard, so `approvalRequired` is true for both; `connectedServices`
- * and `permissions` are optional layers; the egress record is an allowlist.
+ * and `permissions` are optional layers; the egress record is an allowlist;
+ * the sequence/taint layer (0.2.0) is optional and driven by a host-configured
+ * taint tracker.
  */
 import { GuardError } from './errors.ts';
 import { canonicalJson } from './hash.ts';
 import { resolveAction, serviceOf } from './catalog.ts';
 import { detectRedline } from './redlines.ts';
+import { evaluateSequenceHit, type SequenceContext } from './sequence.ts';
 import type {
   ActionCatalog,
   AutoApprovalRule,
@@ -24,6 +27,7 @@ import type {
   RedlineHit,
   ResolvedActionDef,
   RiskLevel,
+  SequenceHit,
   Verdict,
 } from './types.ts';
 
@@ -201,6 +205,12 @@ export interface PolicyContext {
   allowedRoots: readonly string[];
   rules: readonly AutoApprovalRule[];
   now: number;
+  /**
+   * Optional cross-call taint state. When present, the sequence layer runs
+   * after red lines and before the connection layer; the tracker is only read
+   * (matching never mutates it). Without it, the layer is skipped.
+   */
+  sequence?: SequenceContext;
 }
 
 interface DecisionBase {
@@ -220,6 +230,7 @@ function blocked(
   reasonKeys: string[],
   redline?: RedlineHit,
   riskOverride?: RiskLevel,
+  sequence?: SequenceHit,
 ): Decision {
   return {
     ...base,
@@ -228,6 +239,7 @@ function blocked(
     approvalRequired: false,
     requiresDryRun: false,
     ...(redline ? { redline } : {}),
+    ...(sequence ? { sequence } : {}),
     reasonKeys,
     errorCode,
   };
@@ -267,6 +279,19 @@ export function authorize(actionId: string, rawParams: unknown, ctx: PolicyConte
   const hit = detectRedline({ action, def, known, params, egressAllowed }, { allowedRoots: ctx.allowedRoots });
   if (hit) {
     return blocked(base, 'SEC_REDLINE_BLOCKED', ['reason.redline', hit.labelKey], hit, 'high');
+  }
+
+  // 2b. Sequence / taint — cross-call labels on the parameters. Heuristic,
+  //     read-only over the tracker, and evaluated before every remaining layer
+  //     so no connection/egress/permission/rule/risk setting can lift it.
+  if (ctx.sequence !== undefined) {
+    const labels = ctx.sequence.tracker.match(params);
+    if (labels.length > 0) {
+      const sequenceHit = evaluateSequenceHit(def, labels, ctx.sequence.tracker.rules);
+      if (sequenceHit) {
+        return blocked(base, 'SEC_SEQUENCE_BLOCKED', ['reason.sequence', sequenceHit.labelKey], undefined, undefined, sequenceHit);
+      }
+    }
   }
 
   // 3. Connection — only when the host configured a connected-service list.

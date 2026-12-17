@@ -23,6 +23,7 @@ import { fingerprint } from './hash.ts';
 import { redactSecretShapes } from './mask.ts';
 import { authorize, normalizeParams, type PolicyContext } from './policy.ts';
 import { buildPreview, DEFAULT_PREVIEW_MAX_CHARS, pickResource } from './preview.ts';
+import { createTaintTracker, type TaintTracker } from './sequence.ts';
 import type {
   ActionPreview,
   ApprovalDecider,
@@ -62,11 +63,12 @@ interface ApprovalRecord {
   denyReason?: string;
 }
 
-type EventInput = Omit<GuardAuditInput, 'actor' | 'agent' | 'requestId' | 'ts'>;
+type EventInput = Omit<GuardAuditInput, 'actor' | 'agent' | 'requestId' | 'ts' | 'evidenceId'>;
 
 interface RunOptions {
   actor: string;
   requestId?: string;
+  evidenceId?: string;
   approvalId?: string;
   approver?: string;
   fingerprint?: string;
@@ -88,6 +90,7 @@ function clonePreview(preview: ActionPreview): ActionPreview {
 function cloneDecision(decision: Decision): Decision {
   const copy: Decision = { ...decision, reasonKeys: [...decision.reasonKeys] };
   if (decision.redline !== undefined) copy.redline = { ...decision.redline };
+  if (decision.sequence !== undefined) copy.sequence = { ...decision.sequence, labels: [...decision.sequence.labels] };
   return copy;
 }
 
@@ -145,6 +148,8 @@ export function createGuard(options: GuardOptions = {}): Guard {
   }
   const allowedRoots = [...(options.allowedRoots ?? [])];
   const rules = [...(options.rules ?? [])];
+  const tracker: TaintTracker | undefined =
+    options.sequence !== undefined ? createTaintTracker(options.sequence) : undefined;
 
   const approvalTtlMs = options.approvalTtlMs ?? DEFAULT_APPROVAL_TTL_MS;
   if (typeof approvalTtlMs !== 'number' || !Number.isFinite(approvalTtlMs) || approvalTtlMs <= 0) {
@@ -191,6 +196,15 @@ export function createGuard(options: GuardOptions = {}): Guard {
     return typeof requestId === 'string' && requestId !== '' ? requestId.slice(0, 80) : undefined;
   };
 
+  // Context labels only: never part of policy. Non-empty, trimmed, shape-redacted, ≤128 chars.
+  const evidenceIdOf = (context?: GuardContext): string | undefined => {
+    const evidenceId = context?.evidenceId;
+    if (typeof evidenceId !== 'string') return undefined;
+    const trimmed = evidenceId.trim();
+    if (trimmed === '') return undefined;
+    return redactSecretShapes(trimmed).slice(0, 128);
+  };
+
   const policyContext = (now: number): PolicyContext => ({
     catalog,
     eStop,
@@ -201,10 +215,23 @@ export function createGuard(options: GuardOptions = {}): Guard {
     allowedRoots,
     rules,
     now,
+    ...(tracker !== undefined ? { sequence: { tracker } } : {}),
   });
 
-  const writeEvent = (actor: string, requestId: string | undefined, input: EventInput): GuardAuditEvent => {
-    const event = appendGuardEvent(chain, { ...input, actor, agent: agentLabel, requestId, ts: time() });
+  const writeEvent = (
+    actor: string,
+    requestId: string | undefined,
+    evidenceId: string | undefined,
+    input: EventInput,
+  ): GuardAuditEvent => {
+    const event = appendGuardEvent(chain, {
+      ...input,
+      actor,
+      agent: agentLabel,
+      requestId,
+      ...(evidenceId !== undefined ? { evidenceId } : {}),
+      ts: time(),
+    });
     chain.push(event);
     return event;
   };
@@ -245,6 +272,7 @@ export function createGuard(options: GuardOptions = {}): Guard {
     params: GuardParams,
     decision: Decision,
     context?: GuardContext,
+    evidenceId?: string,
   ): ApprovalRequiredOutcome => {
     const now = time();
     const snapshot = cloneParams(params);
@@ -264,7 +292,7 @@ export function createGuard(options: GuardOptions = {}): Guard {
       decision,
     };
     approvals.set(approvalId, request);
-    writeEvent(actorOf(context), requestIdOf(context), {
+    writeEvent(actorOf(context), requestIdOf(context), evidenceId, {
       type: 'approval_requested',
       action,
       service: decision.service,
@@ -298,10 +326,16 @@ export function createGuard(options: GuardOptions = {}): Guard {
     run: RunOptions,
   ): Promise<ResolvedOutcome<T>> => {
     const resource = pickResource(params, action);
+    // Labels of tainted parameters consumed by this call, read before the
+    // handler runs (the handler may itself mark values through guard.taint).
+    const consumedLabels = tracker !== undefined ? tracker.match(params) : [];
     try {
       // The handler gets its own copy: mutating it cannot change the snapshot or the audit.
       const result = await handler(cloneParams(params));
-      writeEvent(run.actor, run.requestId, {
+      // Cross-call taint: remember string leaves of the result (bounded) unless
+      // the action is a declassify action. Never blocks the call that produced it.
+      if (tracker !== undefined) tracker.recordResult(action, result, consumedLabels);
+      writeEvent(run.actor, run.requestId, run.evidenceId, {
         type: 'executed',
         action,
         service: decision.service,
@@ -325,7 +359,7 @@ export function createGuard(options: GuardOptions = {}): Guard {
         ...(run.approver !== undefined ? { approver: run.approver } : {}),
       };
     } catch (error) {
-      writeEvent(run.actor, run.requestId, {
+      writeEvent(run.actor, run.requestId, run.evidenceId, {
         type: 'executed',
         action,
         service: decision.service,
@@ -361,6 +395,7 @@ export function createGuard(options: GuardOptions = {}): Guard {
     const action = typeof actionId === 'string' ? actionId : '';
     const actor = actorOf(context);
     const requestId = requestIdOf(context);
+    const evidenceId = evidenceIdOf(context);
     const now = time();
     const decision = authorize(action, rawParams, policyContext(now));
 
@@ -373,7 +408,7 @@ export function createGuard(options: GuardOptions = {}): Guard {
 
     if (decision.verdict === 'block') {
       const errorCode = decision.errorCode ?? 'GUARD_BLOCKED';
-      writeEvent(actor, requestId, {
+      writeEvent(actor, requestId, evidenceId, {
         type: 'blocked',
         action,
         service: decision.service,
@@ -396,7 +431,7 @@ export function createGuard(options: GuardOptions = {}): Guard {
     }
     if (!params) {
       // Defense in depth: a non-block verdict implies the parameters normalized.
-      writeEvent(actor, requestId, {
+      writeEvent(actor, requestId, evidenceId, {
         type: 'blocked',
         action,
         service: decision.service,
@@ -412,9 +447,17 @@ export function createGuard(options: GuardOptions = {}): Guard {
     }
 
     if (decision.verdict === 'allow') {
-      return runHandler(action, params, handler, decision, 'allow', { actor, requestId });
+      // The fingerprint binds the executed event to the exact normalized
+      // parameters (same value an approval and a receipt carry), including on
+      // the direct allow path.
+      return runHandler(action, params, handler, decision, 'allow', {
+        actor,
+        requestId,
+        evidenceId,
+        fingerprint: fingerprint(params),
+      });
     }
-    return requestApproval(action, params, decision, context);
+    return requestApproval(action, params, decision, context, evidenceId);
   };
 
   const approve = (approvalId: string, approver: string): ApprovalUpdate => {
@@ -428,7 +471,7 @@ export function createGuard(options: GuardOptions = {}): Guard {
     request.status = 'approved';
     request.approver = name;
     request.decidedAt = now;
-    writeEvent(name, undefined, {
+    writeEvent(name, undefined, undefined, {
       type: 'approval_approved',
       action: request.action,
       service: request.decision.service,
@@ -459,7 +502,7 @@ export function createGuard(options: GuardOptions = {}): Guard {
     if (typeof reason === 'string' && reason.trim() !== '') {
       request.denyReason = redactSecretShapes(reason.trim()).slice(0, 200);
     }
-    writeEvent(name, undefined, {
+    writeEvent(name, undefined, undefined, {
       type: 'approval_denied',
       action: request.action,
       service: request.decision.service,
@@ -492,6 +535,7 @@ export function createGuard(options: GuardOptions = {}): Guard {
     const now = time();
     const actor = actorOf(context);
     const requestId = requestIdOf(context);
+    const evidenceId = evidenceIdOf(context);
     const request = approvals.get(approvalId);
 
     const refuse = (
@@ -501,7 +545,7 @@ export function createGuard(options: GuardOptions = {}): Guard {
     ): ResolvedOutcome<T> => {
       const action = request?.action ?? 'unknown';
       const decision = extra.decision ?? request?.decision;
-      writeEvent(actor, requestId, {
+      writeEvent(actor, requestId, evidenceId, {
         type: 'blocked',
         action,
         service: extra.service ?? decision?.service ?? 'unknown',
@@ -558,8 +602,9 @@ export function createGuard(options: GuardOptions = {}): Guard {
       effective = cloneParams(request.params);
     }
 
-    // Re-evaluate policy at execution time: e-stop, red lines, egress, connection,
-    // permission and time-based rules may all have changed since approval.
+    // Re-evaluate policy at execution time: e-stop, parameters, red lines,
+    // sequence/taint, connection, egress, permission and time-based rules may
+    // all have changed since approval. A sequence block cannot be lifted here.
     const decision = authorize(request.action, effective, policyContext(now));
     if (decision.verdict === 'block') {
       return refuse(decision.errorCode ?? 'GUARD_BLOCKED', decision.reasonKeys, { params: effective, decision });
@@ -572,6 +617,7 @@ export function createGuard(options: GuardOptions = {}): Guard {
     return runHandler(request.action, effective, handler, request.decision, request.verdict, {
       actor,
       requestId,
+      evidenceId,
       approvalId: request.approvalId,
       approver: request.approver,
       fingerprint: request.fingerprint,
@@ -666,6 +712,7 @@ export function createGuard(options: GuardOptions = {}): Guard {
     get eStop() {
       return eStop;
     },
+    taint: tracker,
     evaluate,
     preview,
     call,

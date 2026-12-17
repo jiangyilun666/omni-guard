@@ -1,7 +1,7 @@
 {
   "name": "omni-guard",
-  "version": "0.1.0",
-  "description": "Drop-in trust guard for AI tool calls: deny-by-default action catalog, fixed-order policy, red lines, bounded dry-run preview, approval bound to the exact parameter fingerprint, and a masked hash-chained audit. Zero dependencies, TypeScript, runs natively on Node 24. Extracted/adapted from Omni.",
+  "version": "0.2.0",
+  "description": "Drop-in trust guard for AI tool calls: deny-by-default action catalog, fixed-order policy, red lines, bounded cross-call taint/sequence checks, bounded dry-run preview, approval bound to the exact parameter fingerprint, evidence ids, and a masked hash-chained audit. Zero dependencies, TypeScript, runs natively on Node 24. Extracted/adapted from Omni.",
   "type": "module",
   "license": "Apache-2.0",
   "engines": {
@@ -14,11 +14,13 @@
     "src",
     "SPEC.md",
     "README.md",
+    "CHANGELOG.md",
     "SECURITY.md",
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "formal": "node src/formal.ts"
   },
   "keywords": [
     "ai-agents",
@@ -30,6 +32,9 @@
     "toctou",
     "audit-log",
     "tamper-evident",
+    "taint-tracking",
+    "formal-verification",
+    "bounded-model-checking",
     "security",
     "typescript",
     "zero-dependencies",

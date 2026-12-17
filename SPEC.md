@@ -1,9 +1,12 @@
-# omni-guard — behavioural specification (v0.1)
+# omni-guard — behavioural specification (v0.2)
 
-Normative contract for omni-guard 0.1.0. The shipped implementation and the
-assertions in `test/*.test.ts` define v0.1 behaviour; if this file and the code
+Normative contract for omni-guard 0.2.0. The shipped implementation and the
+assertions in `test/*.test.ts` define 0.2.0 behaviour; if this file and the code
 disagree, treat it as a bug and open an issue. Sections marked **informative**
-are not part of the contract.
+are not part of the contract. Sections 1–14 describe the 0.1.0 base and remain
+normative except where updated inline (policy order, audit fields); §15–§17 add
+the 0.2.0 sequence/taint layer, evidence identity and bounded formal
+verification. Everything in `0.2.x` is a preview and un-audited.
 
 ## 1. Scope and vocabulary
 
@@ -81,7 +84,8 @@ destructive even locally.
 `authorize(actionId, rawParams, context)` evaluates layers in this exact order
 and stops at the first blocking one. `guard.evaluate` calls it with the guard's
 configuration. Evaluation never calls a handler, creates an approval or writes
-audit.
+audit. The optional sequence/taint layer (§15) is skipped when
+`context.sequence` is absent.
 
 1. **E-stop** — active → `block`, error `ESTOP_ACTIVE`, reasons
    `['reason.estopActive']`. Checked before parameter validation.
@@ -90,22 +94,28 @@ audit.
 3. **Red lines** (SPEC §7) — first matching predicate → `block`, error
    `SEC_REDLINE_BLOCKED`, reasons `['reason.redline', <labelKey>]`, the hit in
    `decision.redline`, and `riskLevel` forced to `high`.
-4. **Connection** — only when `connectedServices` is configured (even `[]`):
+4. **Sequence / taint** (SPEC §15; only when `context.sequence` is present) —
+   the tracker's `match(params)` labels are evaluated against the tracker's
+   rules in array order; first hit → `block`, error `SEC_SEQUENCE_BLOCKED`,
+   reasons `['reason.sequence', <rule.labelKey>]`, the hit in
+   `decision.sequence` (`{ ruleId, labelKey, labels }`). The tracker is only
+   read, never mutated, by evaluation. No hit → continue.
+5. **Connection** — only when `connectedServices` is configured (even `[]`):
    the action's service must be an element; otherwise `block`,
    `CONN_NOT_CONNECTED`, reason `reason.notConnected`.
-5. **Egress switch** — when the definition has `egress: true` and egress is
+6. **Egress switch** — when the definition has `egress: true` and egress is
    disabled for its service → `block`, `NET_EGRESS_DISABLED`, reason
    `reason.egressDisabled`.
-6. **Permission** — only when permissions are configured: exact action id or
+7. **Permission** — only when permissions are configured: exact action id or
    `<service>.*` must be listed; otherwise `block`, `PERM_DENIED`, reason
    `reason.permissionMissing`. A global `*` is never honoured. When neither
    `options.permissions` nor `options.agent.permissions` is given, the layer is
    skipped.
-7. **Auto-approval rule** — rules cannot cover this action (SPEC §6) are
+8. **Auto-approval rule** — rules cannot cover this action (SPEC §6) are
    ignored. The first matching rule (array order) → `allow`, `autoApprovedBy:
    <rule id>`, reasons `['reason.autoApproved']`, `approvalRequired: false`,
    `requiresDryRun: false`.
-8. **Risk**:
+9. **Risk**:
    - `riskLevel === 'high'` **or** `reversibility === 'irreversible'` **or**
      `destructive === true` → `approve`; `approvalRequired: true`,
      `requiresDryRun: true`. Reasons, in this order: `reason.unknownAction`
@@ -123,7 +133,7 @@ A `block` decision has `approvalRequired: false` and `requiresDryRun: false`.
 Every decision carries `action`, `service`, `known`, `verdict`, `riskLevel`,
 `reversibility`, `actionType`, `egress`, `destructive`, `approvalRequired`,
 `requiresDryRun`, `reasonKeys` and, when applicable, `autoApprovedBy`,
-`redline`, `errorCode`.
+`redline`, `sequence`, `errorCode`.
 
 **Informative:** `confirm` and `approve` both go through the guard's approval
 flow (the two differ in `verdict` and in how a UI may present them), which is
@@ -333,9 +343,10 @@ for verdict `confirm`. `preview.fingerprint` equals `fingerprint`.
      When `params` is omitted, the frozen snapshot is used.
   8. Policy is re-evaluated for the action and the parameters that would run.
      If the verdict is `block` (e.g. e-stop raced in, a red line now matches, a
-     permission or connection was removed, egress was disabled, or a
-     time-limited situation changed), execute refuses with that decision's
-     `errorCode`, `reasonKeys`, `decision` and `redline`.
+     sequence/taint rule now matches, a permission or connection was removed,
+     egress was disabled, or a time-limited situation changed), execute refuses
+     with that decision's `errorCode`, `reasonKeys`, `decision`, `redline` /
+     `sequence`; the approval is not consumed.
   9. Otherwise the approval is marked `consumed` (`consumedAt = now`)
      **before** the handler is invoked — single use, including under
      re-entrant or concurrent calls. The handler receives a fresh normalized
@@ -403,8 +414,8 @@ is `evt-` followed by `seq` zero-padded to six digits.
 
 Stored fields: `id, seq, prevHash, hash, ts, type, actor, agent, action,
 service, resource, riskLevel, verdict, result, paramsMasked, reasonKeys`,
-and optional `requestId, errorCode, approvalId, approver, fingerprint, note`.
-`type` is one of `blocked, approval_requested, approval_approved,
+and optional `requestId, errorCode, approvalId, approver, fingerprint, note,
+evidenceId`. `type` is one of `blocked, approval_requested, approval_approved,
 approval_denied, executed`; `result` is one of `success, failure, blocked,
 pending, approved, denied`.
 
@@ -415,6 +426,21 @@ optional fields as `requestId ?? ''`, `errorCode ?? ''`, `approvalId ?? ''`,
 `approver ?? ''`, `fingerprint ?? ''`, `note ?? ''`. `id` and `hash` are not
 hashed. `guardEventHash(event)` computes this.
 
+**evidenceId (0.2.0, hash compatibility rule):** `evidenceId` is *not* part of
+the `?? ''` group. It is appended to `P` as the key `evidenceId` **only when
+the stored event has `evidenceId !== undefined`**. Consequently:
+- an event without `evidenceId` hashes bit-identically to 0.1.0 (the same
+  `P`, the same canonical JSON, the same digest);
+- an event with `evidenceId` hashes a `P` that has one extra key
+  (`evidenceId: <value>`), so the hash differs; it is never hashed as
+  `evidenceId ?? ''` and an absent key is not the same as `''`;
+- a JSON round-trip preserves the presence/absence of the field, so the hash
+  stays verifiable.
+`guardEventHash` implements exactly this; `verifyGuardAudit` recomputes it.
+The evidence id value itself is stored cleaned: trimmed, credential-shape
+redacted, at most 128 characters (optional fields are stored only when the
+input value was not `undefined`). See §11.5 and §16.
+
 At append time: `paramsMasked = maskParams(input.params)`; `ts = input.ts ??
 Date.now()`; `riskLevel` defaults to `high`. Every string label is passed
 through credential-shape redaction and trimmed: `actor` and `agent` (max 80,
@@ -422,9 +448,9 @@ empty → `unknown`), `action` (max 120), `service` (max 40, defaults to the
 action's service prefix, empty → `unknown`), `resource` (max 200, defaults to
 `action`, empty → `action`), each reason key (max 80, at most 20),
 `requestId` (80), `errorCode` (60), `approvalId` (80), `approver` (80),
-`fingerprint` (128), `note` (200). Optional fields are stored only when the
-input value was not `undefined`. `guardEventHash` is defined over the stored
-values, so a JSON round-trip keeps the hash verifiable.
+`fingerprint` (128), `note` (200), `evidenceId` (128). Optional fields are
+stored only when the input value was not `undefined`. `guardEventHash` is
+defined over the stored values, so a JSON round-trip keeps the hash verifiable.
 
 ### 11.2 Masking (before write)
 
@@ -468,8 +494,8 @@ credentials in tool parameters at all.
 | Trigger | `type` | `result` | Extra fields |
 | --- | --- | --- | --- |
 | `call` → verdict `block` | `blocked` | `blocked` | `errorCode`, `reasonKeys`; `actor` = context/default actor; `requestId` from context |
-| `call` → verdict `allow` → handler returns | `executed` | `success` | `verdict: 'allow'`; written only after the handler settles |
-| `call` → verdict `allow` → handler throws/rejects | `executed` | `failure` | `errorCode: 'HANDLER_ERROR'`; handler message is **not** stored |
+| `call` → verdict `allow` → handler returns | `executed` | `success` | `verdict: 'allow'`; `fingerprint` = fingerprint of the normalized parameters (since 0.2.0); written only after the handler settles |
+| `call` → verdict `allow` → handler throws/rejects | `executed` | `failure` | `errorCode: 'HANDLER_ERROR'`; `fingerprint` as above; handler message is **not** stored |
 | `call` → verdict `approve` / `confirm` | `approval_requested` | `pending` | `approvalId`, `fingerprint`, `verdict` (`approve`/`confirm`) |
 | `approve` succeeds | `approval_approved` | `approved` | `actor` = `approver` = approver label, `approvalId`, `fingerprint` |
 | `deny` succeeds | `approval_denied` | `denied` | `actor` = `approver`, `approvalId`, `fingerprint`, `note` = deny reason |
@@ -482,6 +508,19 @@ calls and dispatcher-level failures (`GUARD_INVALID_TOOL_CALL`,
 `GUARD_NO_HANDLER`) do not write audit. `actor` defaults to `options.actor`,
 then the agent id, then `'host'`; `agent` is the agent id or `'unknown'`.
 Approval events use the approver as `actor`.
+
+**evidenceId on events (0.2.0):** `call`, `execute` and `callWithApproval`
+accept `GuardContext.evidenceId` (non-empty string; trimmed, credential-shape
+redacted, at most 128 characters; blank, non-string or absent is treated as
+absent). When supplied, it is stored on every audit event that call/execute
+writes: `blocked` (policy block or malformed parameters), `approval_requested`
+(created by `call`), `executed` (success or failure), and the `blocked`
+refusals written by `execute` (e-stop, unknown/pending/denied/consumed/expired
+approval, invalid/changed parameters, policy re-check block). `approve` and
+`deny` take no context, so `approval_approved` and `approval_denied` never
+carry an `evidenceId`. `callWithApproval` forwards its context to both its
+`call` and its `execute`, so both events carry it. Events without a supplied
+evidenceId omit the field and hash exactly as in 0.1.0 (§11.1).
 
 ### 11.4 Verification
 
@@ -510,6 +549,28 @@ events are shared objects and must be treated as immutable (mutating one makes
 a seed that passes `verifyGuardAudit` (a complete chain from seq 1); otherwise
 it throws `GuardConfigError` with code `AUDIT_CHAIN_INVALID`. The guard then
 continues from the seed's last `seq`/`hash`.
+
+### 11.5 Evidence id and hash compatibility (0.2.0)
+
+`appendGuardEvent` input accepts optional `evidenceId?: string`; the stored
+event has `evidenceId` only when the input value was not `undefined` (an empty
+string is stored as `''` and hashed as `''`; only absence changes the hash
+shape). The event hash covers `evidenceId` only when present (§11.1). This
+keeps every 0.1.0 event hash bit-identical while letting a host bind an
+audit chain to the cross-repo evidence identity:
+
+```
+evidenceId = sha256Hex(canonicalJson({ action, paramsFingerprint, supplyDigest }))
+```
+
+where `action` is the full action id, `paramsFingerprint` is
+`fingerprint(normalizedParams)` (the same value as the event's `fingerprint`
+and an approval's fingerprint), and `supplyDigest` is the agent-supply
+attestation digest. `computeEvidenceId` is exported from `src/evidence.ts`
+(§16); the audit layer does not require a 64-hex shape — `GuardContext`
+accepts any non-empty ≤128-character string label, and hosts may use another
+scheme. `approve`/`deny` write no evidenceId. This binding is a content hash,
+not a signature; whoever can rewrite the chain can recompute ids.
 
 ## 12. Tool-loop adapters
 
@@ -545,8 +606,9 @@ continues from the seed's last `seq`/`hash`.
 
 Policy `errorCode`s (in `Decision.errorCode` and `blocked` outcomes):
 `ESTOP_ACTIVE`, `GUARD_INVALID_PARAMS`, `SEC_REDLINE_BLOCKED`,
-`CONN_NOT_CONNECTED`, `NET_EGRESS_DISABLED`, `PERM_DENIED`; `GUARD_BLOCKED` is
-a defensive fallback when a block decision carries no code.
+`SEC_SEQUENCE_BLOCKED` (0.2.0 sequence/taint layer), `CONN_NOT_CONNECTED`,
+`NET_EGRESS_DISABLED`, `PERM_DENIED`; `GUARD_BLOCKED` is a defensive fallback
+when a block decision carries no code.
 
 Approval / execution refusal codes: `APPR_NOT_FOUND`, `APPR_NOT_APPROVED`,
 `APPR_DENIED`, `APPR_ALREADY_USED`, `APPR_EXPIRED`, `APPR_PARAMS_CHANGED`,
@@ -564,14 +626,18 @@ a finite number); `GuardConfigError` (extends `GuardError`) with codes
 handler and for a non-boolean `setEStop` argument.
 
 Reason keys: `reason.estopActive`, `reason.invalidParams`, `reason.redline`,
-`reason.notConnected`, `reason.egressDisabled`, `reason.permissionMissing`,
-`reason.autoApproved`, `reason.unknownAction`, `reason.highRisk`,
-`reason.irreversible`, `reason.destructive`, `reason.manualApproval`,
-`reason.mediumRisk`, `reason.egressConfirm`, `reason.lowRisk`; red-line labels
-from §7; refusal reasons `reason.approvalNotFound`, `reason.approvalPending`,
-`reason.approvalDenied`, `reason.approvalConsumed`, `reason.approvalExpired`,
-`reason.approvalParamsChanged`, `reason.approvalRefused`,
-`reason.invalidApprover`. Rule validation strings are listed in §6.
+`reason.sequence` (0.2.0), `reason.notConnected`, `reason.egressDisabled`,
+`reason.permissionMissing`, `reason.autoApproved`, `reason.unknownAction`,
+`reason.highRisk`, `reason.irreversible`, `reason.destructive`,
+`reason.manualApproval`, `reason.mediumRisk`, `reason.egressConfirm`,
+`reason.lowRisk`; red-line labels from §7; sequence rule label keys from §15
+(`sequence.exfiltration`, `sequence.untrustedExecution` by default, or the
+configured `rule.labelKey`); refusal reasons `reason.approvalNotFound`,
+`reason.approvalPending`, `reason.approvalDenied`, `reason.approvalConsumed`,
+`reason.approvalExpired`, `reason.approvalParamsChanged`,
+`reason.approvalRefused`, `reason.invalidApprover`. Rule validation strings
+are listed in §6. `Decision.sequence` is `{ ruleId, labelKey, labels }`; a
+sequence block's `reasonKeys` are `['reason.sequence', <rule.labelKey>]`.
 
 Unknown actions: not hard-blocked by default — they fall through to `approve`
 (high, irreversible, egress, destructive) and therefore require explicit
@@ -579,7 +645,7 @@ approval. They are hard-blocked when a red line matches, when the permission or
 connection layer rejects them, when the egress switch is disabled, or during an
 e-stop.
 
-## 14. Non-goals (v0.1)
+## 14. Non-goals (v0.1; see §15–§17 for 0.2.0 additions)
 
 No code execution, sandboxing or process isolation; no network, model or MCP
 transport; no persistence, database, WORM or external anchoring; no key
@@ -588,3 +654,234 @@ i18n texts; no workflow/scheduling of human approvals; no streaming or
 cancellation; no dynamic or policy-as-code rules; no automatic approval expiry
 callbacks. Those belong to the integrating host. Interfaces may change before
 1.0.
+
+0.2.0 adds a heuristic, value-based taint/sequence layer (not a dataflow
+proof), a content-hash evidence identity (not a signature), and a bounded
+finite-domain verifier (not a general SMT proof). It still provides no
+sandbox, no network, no persistence, no cryptographic key handling and no
+third-party audit.
+
+## 15. Sequence / taint layer (0.2.0)
+
+This layer is **optional, heuristic, value-based taint**. It is not a dataflow
+proof and its absence of a block is not evidence that no exfiltration or
+untrusted execution is possible.
+
+### 15.1 Options and tracker
+
+`createTaintTracker(options)` builds a `TaintTracker`; `createGuard({
+sequence: options })` builds one internally and exposes it as `guard.taint`
+(`undefined` when `sequence` is omitted). `SequenceOptions`:
+
+| option | meaning |
+| --- | --- |
+| `sources` (required) | object mapping action id → label array. Lookup for an action is exact id, then `<service>.*`, then `*`; the first present entry wins. |
+| `rules` | rule array; omitted → `DEFAULT_SEQUENCE_RULES`; provided → replaces the defaults. |
+| `maxValuesPerLabel` | integer ≥ 1, default 512, clamped to ≤ 10000. Oldest value is evicted when the cap is exceeded; duplicates are ignored. |
+| `maxValueLength` | integer ≥ 4, default 256, clamped to ≤ 4096. Longer values are stored as their prefix of this length. |
+| `declassifyActions` | action ids whose handler results are never recorded. |
+| `propagateResults` | default `true`. When `false`, results only receive the action's source labels (labels of tainted parameters are not propagated). |
+
+Malformed options (non-object, invalid `sources`, malformed rule, non-integer
+or out-of-range numeric option, non-boolean `propagateResults`, non-array
+`declassifyActions`) throw `GuardConfigError` with code `GUARD_CONFIG_INVALID`.
+`createGuard` surfaces the same error.
+
+A rule is `{ id, labels, labelKey, appliesTo?: { types?, egress?, destructive?,
+riskLevels? } }`. `id`/`labelKey` must be non-empty strings, `labels` a
+non-empty string array, `appliesTo` (when present) may specify any subset of
+the four conditions; the rule applies when **every specified** condition
+matches the effective action definition (`types` ∈ `type`; `egress` / 
+`destructive` boolean equality; `riskLevels` ∈ `riskLevel`). `egress` is the
+normalized definition's `egress` (send actions are normalized to `true`).
+
+Tracker methods (deterministic, no I/O):
+
+- `markValue(value, labels, sourceAction?)` — remember every scalar string
+  leaf of `value` (length ≥ 4, truncated to `maxValueLength`) under each label
+  in `labels`. `sourceAction` is accepted for host bookkeeping and is not used
+  by matching. Values shorter than 4 characters are ignored; non-string leaves
+  are ignored.
+- `match(value)` — sorted unique labels of tracked values matched by any
+  scalar string leaf of `value`. A leaf matches a tracked value when they are
+  equal, or when the tracked value is at least 8 characters long and the leaf
+  contains it as a substring. At most 128 leaves and depth 8 are inspected and
+  only the first 4096 characters of each leaf are scanned.
+- `recordResult(actionId, result, consumedLabels?)` — no-op returning `[]` for
+  an action in `declassifyActions`; otherwise labels = source labels of the
+  action ∪ `consumedLabels` when `propagateResults` is true; records each
+  scalar string leaf of `result` (length ≥ 4) under those labels and returns
+  the sorted label set (empty when no label applies).
+- `sourceLabels(actionId)` — the configured labels for the action (exact,
+  `<service>.*`, `*`).
+- `size()` / `snapshot()` — total remembered values / a copy keyed by label,
+  oldest first.
+
+**Bounded memory:** per-label cap with FIFO eviction as above; at most 64
+distinct labels are remembered and a new label beyond the cap is ignored; each
+value is length-bounded; one inspection is bounded by 128 leaves / depth 8 /
+4096 characters per string.
+
+### 15.2 Labels on handler results
+
+After a handler returns successfully in `call` or `execute`, the guard records
+the result with `recordResult(actionId, result, consumedLabels)`, where
+`consumedLabels` is `tracker.match(params)` computed **before** the handler
+runs. Thus result labels are the action's source labels ∪ labels of tainted
+parameters consumed by that call (unless declassified or
+`propagateResults: false`). A handler that throws records nothing. The call
+that produces the result is never blocked by the labels it is about to add.
+
+### 15.3 Blocking semantics
+
+On every policy evaluation with `context.sequence`, after red lines and before
+the connection layer, `match(params)` is computed. If non-empty, the tracker's
+rules are evaluated in array order; the first rule that (a) has at least one
+matched label in its `labels` and (b) applies to the definition produces a
+block:
+
+```
+verdict: 'block', errorCode: 'SEC_SEQUENCE_BLOCKED',
+reasonKeys: ['reason.sequence', rule.labelKey],
+decision.sequence: { ruleId, labelKey, labels }  // labels = matched ∩ rule.labels, sorted
+```
+
+`approvalRequired` and `requiresDryRun` are false; `riskLevel` is the
+definition's (not forced). A sequence block is not liftable by connection,
+egress, permission, auto-approval rules, risk, or an approval; `execute`
+re-evaluates policy, so a taint appearing after approval refuses execution
+with `SEC_SEQUENCE_BLOCKED` without consuming the approval. E-stop (checked
+first) and red lines (checked before the sequence layer) still win.
+`evaluate` reads the tracker without mutating it; `preview` ignores taint and
+is unchanged. Blocked events are audited with the usual shape and
+`errorCode: 'SEC_SEQUENCE_BLOCKED'`.
+
+The default rules are:
+
+| id | labels | appliesTo |
+| --- | --- | --- |
+| `seq.exfiltration` | `pii`, `secret`, `credential` | `{ egress: true }` |
+| `seq.untrusted-execution` | `untrusted` | `{ types: ['execute'] }` |
+
+Rule label keys are `sequence.exfiltration` and `sequence.untrustedExecution`.
+`DEFAULT_SEQUENCE_RULES` is exported (frozen); spread it to extend rather than
+replace the defaults.
+
+For a host calling `authorize` directly, pass the tracker as
+`PolicyContext.sequence = { tracker }`; `evaluateSequenceHit(def,
+matchedLabels, rules)` is the pure rule evaluator used by the layer.
+
+**Honest limits:** only scalar string leaves of results are tracked; numbers,
+keys and derived/encoded values are not; changing, reformatting, hashing or
+splitting a value drops or hides taint; values are tracked only by their
+first `maxValueLength` characters; long parameter strings are scanned only to
+4096 characters; lookalike data can produce false positives; the label
+configuration and rules are host policy, not verified truth.
+
+## 16. Evidence identity (0.2.0)
+
+`computeEvidenceId({ action, paramsFingerprint, supplyDigest })` returns:
+
+```
+sha256Hex(canonicalJson({ action, paramsFingerprint, supplyDigest }))
+```
+
+It validates that all three inputs are strings (`TypeError` otherwise; the
+input itself must be an object). It does not require non-empty or 64-hex
+inputs — the digest is a pure function of the three strings. `EVIDENCE_ID_PATTERN
+= /^[0-9a-f]{64}$/` and `isEvidenceId(value)` are exported for shape checks.
+`paramsFingerprint` is `fingerprint(normalizedParams)` (§3), the same value as
+an approval fingerprint and an executed event's `fingerprint`; `supplyDigest`
+is the agent-supply attestation digest. The id is a content hash, not a
+signature or MAC.
+
+Cross-repo test vector A (asserted in `test/evidence.test.ts`):
+
+| input | value |
+| --- | --- |
+| `action` | `email.send` |
+| `params` | `{"to":"alice@example.com","subject":"hello"}` |
+| `paramsFingerprint` | `245994f028e1c68dd5102a28099721227e01326cedbb20d10686fb610c3ceb83` |
+| `supplyDigest` (SHA-256 of the canonical supply body below) | `e74512d661c01e3e3f2974e306fe2bade6cd3ee210f7594c568402419be9df95` |
+| `evidenceId` | `60cf4258bd00e11c0cc790117b6f89eb9cd0410703ac509f0dca2428aa4177b9` |
+
+The supply body used for the vector is the canonical JSON of
+`{"attestationVersion":1,"kind":"agent-supply.skill-audit","issuedAt":"2026-12-17T00:00:00.000Z","skill":{"files":[],"name":"demo-skill","version":"0.1.0"},"verdict":"pass","summary":{"errors":0,"info":0,"warnings":0},"findings":[]}`
+(no `attestationDigest` field); `supplyDigest = sha256Hex(canonicalJson(body))`.
+Event storage and hash compatibility are specified in §11.1 and §11.5.
+
+## 17. Bounded formal verification (0.2.0)
+
+`verifyGuardPolicy(options?)` (exported from `src/formal.ts` and the package
+root) runs a **bounded model check** of the policy chain. `options.mutants`
+defaults to `true`; `{ mutants: false }` skips the negative controls.
+`node src/formal.ts` / `npm run formal` prints the JSON result and exits 1
+when `ok` is false. The verifier is deterministic, offline and reads no files.
+
+**Declared finite domain** (exact): 20 actions — 18 known representatives
+(`email.list`, `email.send`, `http.get`, `file.write`, `file.delete`,
+`shell.exec`, `calendar.create`, `audit.write`, `audit.list`,
+`permission.grant`, `role.escalate`, `estop.bypass`, `payment.refund`,
+`report.publish`, `file.archive`, `notify.ping`, `file.shred`, `db.query`) and
+2 unknown-action ids (`x.unknown`, `audit.unknown`); 16 parameter
+representatives (`empty`, `benign`, `other`, `credential`, `attach-credential`,
+`bypass-estop`, `path-inside`, `path-outside`, `mass-delete`,
+`mass-boundary`, `dangerous-shell`, `safe-shell`, `tainted`,
+`tainted-nested`, `big-array`, `invalid`); 288 configurations = 2 e-stop × 2
+permission settings (skip, deny-all) × 2 connection settings (skip, empty) × 3
+egress settings (default, off, allowlist) × 3 rule sets (none, allowlist with
+a rule for every action id, title-matching rules) × 2 allowed-root sets
+(none, `/srv/workspace`) × 2 taint states (clean, tainted). States =
+20 × 16 × 288 = 92,160; `checkedStates` counts the states evaluated with the
+real helpers.
+
+**Properties** (8): `redline-blocks`, `redline-blocks-regardless-of-config`,
+`redline-precedes-sequence`, `estop-dominance`,
+`forbidden-rule-classes-never-allowed`, `rule-matched-eligible-auto-approves`,
+`connection-layer-not-skipped`, `sequence-block-not-lifted`. For each, the
+concrete check derives the premise and oracle values from the real
+`detectRedline`, `ruleForbiddenReason`, `ruleMatches`, `evaluateSequenceHit`
+and the configuration, and checks the real `authorize` decision. A property is
+reported `holds` only when both `symbolicHolds` and `exhaustiveHolds` are
+true, with zero violations.
+
+**Symbolic layer:** `src/solver.ts` adapts agent-contract's `formal.py`
+(Apache-2.0) — finite-domain DNF/domain reasoning (equality, disequality,
+membership, bounds, truthiness, variable-variable comparisons) extended with
+explicit finite domains, witness-producing search (`solveFormula`), a node
+budget and fail-loud unsupported handling. The abstraction has 13 variables
+(10 input features + `error`, `verdict`, `autoApproved`) and 13 DNF terms
+(`buildModel`); it is a hand-written over-approximation of the pipeline.
+Properties are proven by showing the violation DNF (model term ∧ premise ∧
+negated conclusion) unsatisfiable over the declared abstract domains.
+
+**Refinement and equivalence:** every concrete state's feature/outcome
+assignment must be admitted by the abstraction; the shipped run reports 0
+states outside the model. 12 of the 13 abstract terms are realized by the
+domain; the remaining term (`ruleEligible=true`, `ruleMatched=false`,
+`risk=approve`) is an unreachable over-approximation. A reference pipeline
+(`referenceAuthorize`) is compared field-by-field with the real `authorize`
+on all 92,160 states (0 mismatches in the shipped run); the mutants are
+switches on that reference pipeline. Mutants: `remove-redline-layer`,
+`weaken-payment-redline` (drops only `redline.payment`; concrete-only, no
+abstract mutation), `remove-estop-layer`, `remove-connection-layer`,
+`allow-forbidden-rule-class`, `remove-sequence-layer`. Each must produce a
+concrete witness `{ action, params, paramsValue, config, verdict, errorCode,
+autoApprovedBy, redline, sequence, reasonKeys, oracle, note }` on a state
+where the real policy passes the property; if any mutant is not caught, `ok`
+is false.
+
+**Result:** `{ ok, bounded, domain, checkedStates, properties, mutants,
+witnesses, solver, model, scope }`. `ok` requires all properties to hold, no
+real state outside the model, no reference-policy mismatch, and (when
+mutants run) every mutant caught. `scope` states the bounded meaning.
+
+**Honest limits:** this is bounded model checking over a declared finite
+abstraction, not a general SMT proof. It does not quantify over arbitrary
+catalogs, action ids, parameter shapes or handler code; it does not cover
+hosts that bypass the guard, handlers that call tools directly, obfuscated
+parameters, or red-line regex evasion. The abstraction's features and terms
+are hand-written; the refinement check and exhaustive real-code pass catch
+drift inside the domain only. A pass means the listed properties hold across
+these representatives and the real code paths they exercise — nothing
+stronger.

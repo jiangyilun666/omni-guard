@@ -50,6 +50,13 @@ export interface GuardAuditInput {
   approver?: string;
   fingerprint?: string;
   note?: string;
+  /**
+   * Optional evidence id (trimmed, shape-redacted, ≤128 chars), e.g. from
+   * `computeEvidenceId`. Stored only when not `undefined`; appended to the
+   * hashed object only when present, so events without it hash exactly as in
+   * 0.1.0 (SPEC §11.1).
+   */
+  evidenceId?: string;
   /** Epoch milliseconds; defaults to `Date.now()`. */
   ts?: number;
 }
@@ -68,6 +75,10 @@ function cleanList(values: readonly string[] | undefined): string[] {
  * Hash over every stored field of an event except `id`, `seq`, `prevHash` and
  * `hash` itself. Optional string fields contribute `''` when absent so the
  * hash of an event and its JSON round-trip agree.
+ *
+ * `evidenceId` is special: it is appended to the hashed object **only** when
+ * the event carries it. Events without `evidenceId` therefore hash exactly as
+ * they did in 0.1.0; an event with `evidenceId` hashes differently.
  */
 export function guardEventHash(
   event: Pick<
@@ -92,32 +103,35 @@ export function guardEventHash(
     | 'approver'
     | 'fingerprint'
     | 'note'
+    | 'evidenceId'
   >,
 ): string {
-  return sha256Hex(
-    canonicalJson({
-      seq: event.seq,
-      prevHash: event.prevHash,
-      ts: event.ts,
-      type: event.type,
-      actor: event.actor,
-      agent: event.agent,
-      action: event.action,
-      service: event.service,
-      resource: event.resource,
-      riskLevel: event.riskLevel,
-      verdict: event.verdict,
-      result: event.result,
-      paramsMasked: event.paramsMasked,
-      reasonKeys: event.reasonKeys,
-      requestId: event.requestId ?? '',
-      errorCode: event.errorCode ?? '',
-      approvalId: event.approvalId ?? '',
-      approver: event.approver ?? '',
-      fingerprint: event.fingerprint ?? '',
-      note: event.note ?? '',
-    }),
-  );
+  const hashed: Record<string, unknown> = {
+    seq: event.seq,
+    prevHash: event.prevHash,
+    ts: event.ts,
+    type: event.type,
+    actor: event.actor,
+    agent: event.agent,
+    action: event.action,
+    service: event.service,
+    resource: event.resource,
+    riskLevel: event.riskLevel,
+    verdict: event.verdict,
+    result: event.result,
+    paramsMasked: event.paramsMasked,
+    reasonKeys: event.reasonKeys,
+    requestId: event.requestId ?? '',
+    errorCode: event.errorCode ?? '',
+    approvalId: event.approvalId ?? '',
+    approver: event.approver ?? '',
+    fingerprint: event.fingerprint ?? '',
+    note: event.note ?? '',
+  };
+  // Compatibility rule (SPEC §11.1): absent evidenceId means the exact 0.1.0
+  // hashed object; present means one extra key. Never hash `evidenceId ?? ''`.
+  if (event.evidenceId !== undefined) hashed.evidenceId = event.evidenceId;
+  return sha256Hex(canonicalJson(hashed));
 }
 
 /**
@@ -155,6 +169,7 @@ export function appendGuardEvent(chain: readonly GuardAuditEvent[], input: Guard
   if (input.approver !== undefined) event.approver = cleanLabel(input.approver, 80);
   if (input.fingerprint !== undefined) event.fingerprint = cleanLabel(input.fingerprint, 128);
   if (input.note !== undefined) event.note = cleanLabel(input.note, 200);
+  if (input.evidenceId !== undefined) event.evidenceId = cleanLabel(input.evidenceId, 128);
   event.hash = guardEventHash(event);
   return event;
 }

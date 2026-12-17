@@ -6,6 +6,7 @@
  * and `omni-connector-contract/src/types.ts`). They are part of the JSON shape
  * of decisions, previews and audit events.
  */
+import type { SequenceOptions, TaintTracker } from './sequence.ts';
 
 export const ACTION_TYPES = ['read', 'write', 'execute', 'send'] as const;
 export type ActionType = (typeof ACTION_TYPES)[number];
@@ -67,6 +68,13 @@ export interface RedlineHit {
   labelKey: string;
 }
 
+/** The sequence rule that matched. `labels` are the matched labels relevant to the rule. */
+export interface SequenceHit {
+  ruleId: string;
+  labelKey: string;
+  labels: string[];
+}
+
 /**
  * A structured auto-approval allowlist (never a regex).
  *
@@ -107,6 +115,8 @@ export interface Decision {
   autoApprovedBy?: string;
   /** The matching red line, when the verdict is `block` because of one. */
   redline?: RedlineHit;
+  /** The matching sequence rule, when the verdict is `block` because of one. */
+  sequence?: SequenceHit;
   reasonKeys: string[];
   errorCode?: string;
 }
@@ -179,6 +189,12 @@ export interface GuardAuditEvent {
   fingerprint?: string;
   /** Bounded, masked free-text note (currently the deny reason). */
   note?: string;
+  /**
+   * Caller-supplied evidence id for the call/execute this event belongs to
+   * (≤128 chars, trimmed, shape-redacted). Absent on 0.1.0-style events and on
+   * events whose context carried none; hashed only when present (SPEC §11).
+   */
+  evidenceId?: string;
 }
 
 export interface AuditVerdict {
@@ -194,6 +210,13 @@ export interface GuardContext {
   actor?: string;
   /** Correlation id copied to audit events (bounded to 80 characters). */
   requestId?: string;
+  /**
+   * Evidence id copied to the audit events written for this call/execute
+   * (blocked, approval_requested, executed, refusals). Non-empty, trimmed,
+   * shape-redacted, at most 128 characters; undefined or blank → absent. Any
+   * string scheme is accepted (e.g. `computeEvidenceId(...)`, 64 hex).
+   */
+  evidenceId?: string;
 }
 
 export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'consumed';
@@ -326,12 +349,24 @@ export interface GuardOptions {
   actor?: string;
   /** Upper bound for the serialized preview params (default 2000, minimum 200). */
   previewMaxChars?: number;
+  /**
+   * Cross-call taint / sequence configuration. When omitted the sequence layer
+   * is skipped. When present, handler results may taint later calls; see
+   * `SequenceOptions` and SPEC §4/§9.
+   */
+  sequence?: SequenceOptions;
 }
 
 export interface Guard {
   readonly catalog: ActionCatalog;
   /** Current emergency-stop state. Set it with `setEStop`. */
   readonly eStop: boolean;
+  /**
+   * The taint tracker created from `options.sequence`, or undefined when the
+   * sequence layer is not configured. Hosts can call `markValue` on it to add
+   * values the guard did not observe itself.
+   */
+  readonly taint?: TaintTracker;
   /** Pure policy evaluation. Never calls a handler, never writes audit, never creates an approval. */
   evaluate(actionId: string, params?: unknown, context?: GuardContext): Decision;
   /** Pure, bounded, masked dry-run preview. Never calls a handler, never writes audit. */

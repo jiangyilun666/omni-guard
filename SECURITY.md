@@ -4,7 +4,7 @@
 
 - **Reporting:** use GitHub **Security → Advisories → Report a vulnerability** on this repository
   (private vulnerability reporting). Do not put exploit details in a public issue.
-- **Version:** `0.1.x` is a preview and has **not** had a third-party security audit. Do not rely
+- **Version:** `0.2.x` is a preview and has **not** had a third-party security audit. Do not rely
   on it as your only control for destructive, regulated or high-value actions without independent
   review.
 
@@ -47,11 +47,34 @@ the real security boundary.
 - **No persistence, keys or network.** Approvals and the audit chain live in memory; there is no
   database, keychain, signature, encryption or external anchoring, and the package makes no
   network calls.
+- **Cross-call taint/sequence is heuristic value-based taint, not a dataflow proof (0.2.0).** Only
+  scalar string leaves of handler results are remembered (bounded length, count and scan budget).
+  Changing, encoding, hashing or splitting a value drops or hides taint; values are tracked by
+  their first `maxValueLength` characters; only the first 4096 characters of a parameter string
+  are scanned; lookalike data can be flagged (false positives). The layer is off unless
+  `createGuard({ sequence })` is configured. A missing sequence block says nothing about whether
+  exfiltration is possible.
+- **Evidence ids are content hashes, not signatures or authentication (0.2.0).**
+  `computeEvidenceId` binds an action id, a parameter fingerprint and a supply digest; anyone can
+  recompute it. `GuardContext.evidenceId` accepts any non-empty ≤128-character host string and is
+  recorded on call/execute audit events; the guard does not verify that the id is meaningful.
+  Trust in an evidence id depends on the host, the receipt/signature layer and where the audit
+  root is anchored.
+- **The formal verifier is bounded (0.2.0).** `verifyGuardPolicy` / `npm run formal` checks the
+  listed properties over a declared finite abstraction (20 actions × 16 parameter
+  representatives × 288 configurations = 92,160 states) against the real policy helpers. It is not
+  a general SMT proof and does not cover arbitrary catalogs, shapes, handler code, host bypasses,
+  obfuscated parameters or red-line regex evasion. The mutant negative controls use a reference
+  pipeline that is compared with the real `authorize` on the same domain; they demonstrate
+  non-vacuity inside the domain, not that the domain is exhaustive.
 
 Reports most useful to us: a way through the documented policy order (e.g. a rule or permission
-lifting a red line), an approval executing parameters that do not fingerprint to the approved
-snapshot, replay of a consumed or expired approval, a blocked/invalid call still invoking a
-handler, a secret listed in `SPEC.md` §11.2 surviving `maskParams` or appearing in a preview, or a
-chain edit that `verifyGuardAudit` accepts. Environment limitations already listed above (direct
-in-process access, host-authenticated approval paths, unrecognised secret formats, obfuscated
-shell, filesystem symlinks) are outside the scope of this library.
+lifting a red line, or a sequence hit lifted by an approval or later layer), an approval executing
+parameters that do not fingerprint to the approved snapshot, replay of a consumed or expired
+approval, a blocked/invalid call still invoking a handler, a secret listed in `SPEC.md` §11.2
+surviving `maskParams` or appearing in a preview, an event without `evidenceId` whose hash differs
+from the 0.1.0 algorithm (or an `evidenceId` that is not covered by the hash), or a chain edit
+that `verifyGuardAudit` accepts. Environment limitations already listed above (direct in-process
+access, host-authenticated approval paths, unrecognised secret formats, obfuscated shell,
+filesystem symlinks, heuristic taint, bounded verification) are outside the scope of this
+library.
