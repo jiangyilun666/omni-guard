@@ -7,9 +7,9 @@
   },
   "title": "omni-guard bounded verification report",
   "kind": "bounded-verification-report",
-  "generatedAt": "2026-12-17T10:04:42.237Z",
+  "generatedAt": "2026-12-17T10:26:57.146Z",
   "nodeVersion": "v24.21.0",
-  "gitCommit": "402c506",
+  "gitCommit": "b831882",
   "summary": {
     "ok": true,
     "bounded": true,

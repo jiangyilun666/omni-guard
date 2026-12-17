@@ -7,9 +7,9 @@
 - Tool: `omni-guard` 0.3.0 (Apache-2.0)
 - Report schema version: 1
 - Content digest: `533c93f41e21ec487d0eae60173bdf546c04ccce62405d6ad2404e8461fad03b`
-- Generated at (volatile): 2026-12-17T10:04:42.237Z
+- Generated at (volatile): 2026-12-17T10:26:57.146Z
 - Node version (volatile): v24.21.0
-- Git commit (volatile): 402c506
+- Git commit (volatile): b831882
 
 `contentDigest` is `sha256Hex(canonicalJson(report))` with the four volatile fields `generatedAt`, `nodeVersion`, `gitCommit` and `contentDigest` removed. The same non-volatile content always yields the same digest.
 
