@@ -1,5 +1,7 @@
 # omni-guard
 
+**中文说明：[README.zh-CN.md](README.zh-CN.md)**
+
 **A drop-in trust guard for AI tool calls.** Wrap the tools your agent already has — with one line — and get conservative risk classification (unknown actions are high-risk/irreversible and need approval), a fixed-order policy, hard red lines, bounded cross-call taint/sequence checks, a bounded dry-run preview, human approval bound to the exact parameters, evidence ids bound to the audit chain, and a masked, hash-chained audit log.
 
 - **Zero runtime dependencies** · TypeScript source · Apache-2.0
