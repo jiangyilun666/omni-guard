@@ -4,3 +4,7 @@ node_modules/
 __pycache__/
 coverage/
 *.tsbuildinfo
+
+# security scan output / toolchain
+security/out/
+security/.tools/
