@@ -1,0 +1,10 @@
+# gitleaks config — reviewed test fixture only.
+# test/redlines.test.ts deliberately passes secret-shaped strings (token=abcdef123456)
+# to verify that the redline engine detects credential egress.
+# Real secrets must never be added to allowlists.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Secret-shaped test inputs for the redline engine"
+paths = ['''test/redlines.test.ts''']
