@@ -4,6 +4,7 @@
 
 - **Reporting:** use GitHub **Security → Advisories → Report a vulnerability** on this repository
   (private vulnerability reporting). Do not put exploit details in a public issue.
+- **Fallback email:** **3688079239@qq.com** (if the private report button is unavailable).
 - **Version:** `0.3.x` is a preview and has **not** had a third-party security audit. Do not rely
   on it as your only control for destructive, regulated or high-value actions without independent
   review.
