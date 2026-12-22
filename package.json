@@ -1,17 +1,23 @@
 {
   "name": "omni-guard",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Drop-in trust guard for AI tool calls: deny-by-default action catalog, fixed-order policy, red lines, bounded cross-call taint/sequence checks, bounded dry-run preview, approval bound to the exact parameter fingerprint, evidence ids, a masked hash-chained audit with id checks, and a publishable bounded verification report. Zero dependencies, TypeScript, runs natively on Node 24. Extracted/adapted from Omni.",
   "type": "module",
   "license": "Apache-2.0",
   "engines": {
     "node": ">=22.18"
   },
+  "bin": {
+    "omni-guard-mcp": "bin/omni-guard-mcp.mjs"
+  },
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./mcp": "./src/mcp.ts",
+    "./formal": "./src/formal.ts"
   },
   "files": [
     "src",
+    "bin",
     "SPEC.md",
     "README.md",
     "README.zh-CN.md",
@@ -23,6 +29,7 @@
   ],
   "scripts": {
     "test": "node --test",
+    "mcp": "node bin/omni-guard-mcp.mjs",
     "formal": "node src/formal.ts",
     "formal:report": "node src/formal.ts --report both"
   },

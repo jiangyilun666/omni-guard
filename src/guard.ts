@@ -53,6 +53,8 @@ interface ApprovalRecord {
   fingerprint: string;
   /** Frozen, normalized parameter snapshot the approval is bound to. */
   params: GuardParams;
+  /** Optional host-supplied resource-state commitment bound at request time. */
+  stateDigest?: string;
   preview: ActionPreview;
   createdAt: number;
   expiresAt: number;
@@ -205,6 +207,18 @@ export function createGuard(options: GuardOptions = {}): Guard {
     return redactSecretShapes(trimmed).slice(0, 128);
   };
 
+  // Resource-state commitment: absent/blank means "not bound"; anything else must
+  // be a non-empty string of at most 256 characters (fail closed otherwise).
+  const stateDigestOf = (context?: GuardContext): { ok: true; value?: string } | { ok: false } => {
+    const raw = context?.stateDigest;
+    if (raw === undefined) return { ok: true };
+    if (typeof raw !== 'string') return { ok: false };
+    const trimmed = raw.trim();
+    if (trimmed === '') return { ok: true };
+    if (trimmed.length > 256) return { ok: false };
+    return { ok: true, value: trimmed };
+  };
+
   const policyContext = (now: number): PolicyContext => ({
     catalog,
     eStop,
@@ -251,6 +265,7 @@ export function createGuard(options: GuardOptions = {}): Guard {
     if (request.decidedAt !== undefined) view.decidedAt = request.decidedAt;
     if (request.consumedAt !== undefined) view.consumedAt = request.consumedAt;
     if (request.denyReason !== undefined) view.denyReason = request.denyReason;
+    if (request.stateDigest !== undefined) view.stateDigest = request.stateDigest;
     return view;
   };
 
@@ -273,6 +288,7 @@ export function createGuard(options: GuardOptions = {}): Guard {
     decision: Decision,
     context?: GuardContext,
     evidenceId?: string,
+    stateDigest?: string,
   ): ApprovalRequiredOutcome => {
     const now = time();
     const snapshot = cloneParams(params);
@@ -286,6 +302,7 @@ export function createGuard(options: GuardOptions = {}): Guard {
       verdict,
       fingerprint: fp,
       params: snapshot,
+      ...(stateDigest !== undefined ? { stateDigest } : {}),
       preview: buildPreview(catalog, action, snapshot, previewMaxChars),
       createdAt: now,
       expiresAt: now + approvalTtlMs,
@@ -310,6 +327,7 @@ export function createGuard(options: GuardOptions = {}): Guard {
       action,
       approvalId,
       fingerprint: fp,
+      ...(stateDigest !== undefined ? { stateDigest } : {}),
       preview: clonePreview(request.preview),
       expiresAt: request.expiresAt,
       decision: cloneDecision(decision),
@@ -446,6 +464,28 @@ export function createGuard(options: GuardOptions = {}): Guard {
       return { status: 'blocked', action, errorCode: 'GUARD_INVALID_PARAMS', reasonKeys: ['reason.invalidParams'], decision: cloneDecision(decision) };
     }
 
+    const state = stateDigestOf(context);
+    if (!state.ok) {
+      writeEvent(actor, requestId, evidenceId, {
+        type: 'blocked',
+        action,
+        service: decision.service,
+        resource: pickResource(params, action),
+        params,
+        riskLevel: decision.riskLevel,
+        verdict: 'block',
+        result: 'blocked',
+        reasonKeys: ['reason.invalidStateDigest'],
+        errorCode: 'GUARD_INVALID_STATE_DIGEST',
+      });
+      return {
+        status: 'blocked',
+        action,
+        errorCode: 'GUARD_INVALID_STATE_DIGEST',
+        reasonKeys: ['reason.invalidStateDigest'],
+        decision: cloneDecision(decision),
+      };
+    }
     if (decision.verdict === 'allow') {
       // The fingerprint binds the executed event to the exact normalized
       // parameters (same value an approval and a receipt carry), including on
@@ -457,7 +497,7 @@ export function createGuard(options: GuardOptions = {}): Guard {
         fingerprint: fingerprint(params),
       });
     }
-    return requestApproval(action, params, decision, context, evidenceId);
+    return requestApproval(action, params, decision, context, evidenceId, state.value);
   };
 
   const approve = (approvalId: string, approver: string): ApprovalUpdate => {
@@ -585,6 +625,15 @@ export function createGuard(options: GuardOptions = {}): Guard {
     if (request.status === 'denied') return refuse('APPR_DENIED', ['reason.approvalDenied']);
     if (request.status === 'consumed') return refuse('APPR_ALREADY_USED', ['reason.approvalConsumed']);
     if (now >= request.expiresAt) return refuse('APPR_EXPIRED', ['reason.approvalExpired']);
+
+    // TOCTOU v2: an approval may be bound to a resource-state commitment. If the
+    // execute presents a different (or malformed) commitment, nothing runs and
+    // the approval is left approved (the host must request a new approval).
+    const state = stateDigestOf(context);
+    if (!state.ok) return refuse('GUARD_INVALID_STATE_DIGEST', ['reason.invalidStateDigest']);
+    if (request.stateDigest !== undefined && state.value !== request.stateDigest) {
+      return refuse('APPR_STATE_CHANGED', ['reason.approvalStateChanged']);
+    }
 
     let effective: GuardParams;
     if (params !== undefined) {

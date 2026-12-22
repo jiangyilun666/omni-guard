@@ -182,9 +182,9 @@ const SCOPE_STATEMENT =
   'claimed for arbitrary catalogs, action ids, parameter shapes, rule sets, hosts or handler code.';
 
 const ASSUMPTIONS: readonly string[] = [
-  'The declared representatives are treated as the domain: 20 actions, 16 parameter representatives and 288 configurations for the policy check; 10-operation and 6-operation alphabets with sequences of length 4 for the approval state machine.',
+  'The declared representatives are treated as the domain: 20 actions, 16 parameter representatives and 288 configurations for the policy check; 10-operation, 6-operation and 6-operation alphabets with sequences of length 4 for the approval state machine (the third alphabet covers state-bound approvals).',
   'The handler used by the approval state machine is a recording stub (it returns a marker object or throws when asked); handler binding is the host\'s job.',
-  'The approval state machine uses a real createGuard with approvalTtlMs = 1000 ms and an injectable clock; the red-line re-check scenario uses a host-supplied mutable ActionCatalog wrapper that swaps one action definition between call and execute.',
+  'The approval state machine uses a real createGuard with approvalTtlMs = 1000 ms and an injectable clock; the red-line re-check scenario uses a host-supplied mutable ActionCatalog wrapper that swaps one action definition between call and execute; the state-binding scenario binds a confirmation approval to state digest state-a and executes with state-a (matching) or state-b (stale).',
   'A red-line, sequence-rule or e-stop hit is allowed to take precedence over the layer under test; properties about a layer state that assumption explicitly in their premise.',
   'The reference pipeline used to demonstrate mutant non-vacuity is a copy of the authorize layer order with mutation switches; its unmutated output is compared with the real authorize on all 92,160 states (0 mismatches in the generated report).',
   'Default sequence rules (seq.exfiltration, seq.untrusted-execution) are the only sequence rules modeled symbolically; custom rules are exercised by tests, not by the rule model.',

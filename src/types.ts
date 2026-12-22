@@ -217,6 +217,13 @@ export interface GuardContext {
    * string scheme is accepted (e.g. `computeEvidenceId(...)`, 64 hex).
    */
   evidenceId?: string;
+  /**
+   * Optional resource-state commitment (opaque, non-empty string ≤256 chars),
+   * e.g. sha256(content) or a row version. On `call` it binds the approval to
+   * that state; on `execute` the same value must be presented, otherwise the
+   * execute is refused with APPR_STATE_CHANGED. It never affects policy.
+   */
+  stateDigest?: string;
 }
 
 export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'consumed';
@@ -228,6 +235,12 @@ export interface ApprovalView {
   status: ApprovalStatus;
   verdict: 'confirm' | 'approve';
   fingerprint: string;
+  /**
+   * Resource-state commitment the approval was bound to (host-supplied opaque
+   * digest), or absent when the host did not bind a state. The same digest must
+   * be presented at execute (TOCTOU v2); a mismatch refuses with APPR_STATE_CHANGED.
+   */
+  stateDigest?: string;
   preview: ActionPreview;
   createdAt: number;
   expiresAt: number;
@@ -282,6 +295,8 @@ export interface ApprovalRequiredOutcome {
   approvalId: string;
   /** Fingerprint of the exact parameters the approval is bound to. */
   fingerprint: string;
+  /** Resource-state commitment the approval is bound to, if the host supplied one. */
+  stateDigest?: string;
   preview: ActionPreview;
   expiresAt: number;
   decision: Decision;
@@ -386,7 +401,9 @@ export interface Guard {
   getApproval(approvalId: string): ApprovalView | undefined;
   /**
    * Execute an approved request once. Without `params`, the frozen snapshot is used.
-   * With `params`, their fingerprint must equal the approved fingerprint.
+   * With `params`, their fingerprint must equal the approved fingerprint. If the
+   * approval was bound to a `context.stateDigest`, the execute must present the same
+   * digest or it is refused with APPR_STATE_CHANGED (TOCTOU v2).
    */
   execute<T = unknown>(
     approvalId: string,

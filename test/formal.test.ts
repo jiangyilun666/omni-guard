@@ -311,9 +311,9 @@ test('formal CLI: node src/formal.ts prints the JSON summary; importing the modu
   assert.equal(parsed.witnesses.length, 6);
   // The default summary now includes the approval state-machine result.
   assert.equal(parsed.approvalStateMachine.ok, true);
-  assert.equal(parsed.approvalStateMachine.sequencesChecked, 11_296);
-  assert.equal(parsed.approvalStateMachine.transitionsChecked, 45_184);
-  assert.equal(parsed.approvalStateMachine.invariants.length, 8);
+  assert.equal(parsed.approvalStateMachine.sequencesChecked, 12_592);
+  assert.equal(parsed.approvalStateMachine.transitionsChecked, 50_368);
+  assert.equal(parsed.approvalStateMachine.invariants.length, 9);
 
   // Importing the module directly must be side-effect free: exactly the probe's line,
   // no JSON summary and no exit code change from the module.

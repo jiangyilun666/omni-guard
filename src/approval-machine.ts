@@ -90,6 +90,7 @@ const INVARIANT_IDS = [
   'executed-params-match-approved-fingerprint',
   'execute-consumes-and-recheck-preserves-approval',
   'replayed-execute-refused',
+  'state-binding-prevents-stale-execute',
   'audit-chain-verifies-after-every-step',
   'executed-audit-event-matches-invocation',
 ] as const;
@@ -109,6 +110,8 @@ const INVARIANT_STATEMENTS: Record<InvariantId, string> = {
     'A successful or failed execute leaves the approval consumed; a blocked execute (including the execute-time e-stop, red-line and sequence/taint re-checks) leaves the approval unconsumed and its status unchanged.',
   'replayed-execute-refused':
     'An execute on an already consumed approval is refused with APPR_ALREADY_USED and does not invoke the handler.',
+  'state-binding-prevents-stale-execute':
+    'An approved, unexpired request bound to a state digest, executed with a different state digest, is refused with APPR_STATE_CHANGED and does not invoke the handler; the approval is left approved (not consumed).',
   'audit-chain-verifies-after-every-step':
     'guard.verifyAudit() is ok after every step and the audit chain never shrinks.',
   'executed-audit-event-matches-invocation':
@@ -128,6 +131,7 @@ const REQUIRED_COVERAGE = [
   'sequenceRecheckBlocked',
   'redlineRecheckBlocked',
   'taintedCallBlocked',
+  'stateChangedRefused',
 ] as const;
 
 interface Coverage {
@@ -146,6 +150,7 @@ interface Coverage {
   taintedCallBlocked: number;
   redlineCallBlocked: number;
   estopCallBlocked: number;
+  stateChangedRefused: number;
 }
 
 function emptyCoverage(): Coverage {
@@ -165,6 +170,7 @@ function emptyCoverage(): Coverage {
     taintedCallBlocked: 0,
     redlineCallBlocked: 0,
     estopCallBlocked: 0,
+    stateChangedRefused: 0,
   };
 }
 
@@ -260,6 +266,18 @@ function createNoteRuntime(): ScenarioRuntime {
   };
 }
 
+function createStateRuntime(): ScenarioRuntime {
+  const clock = { now: 1_700_000_000_000 };
+  const guard = createGuard({
+    catalog: defineCatalog([NOTE_INITIAL]),
+    now: () => clock.now,
+    approvalTtlMs: MACHINE_APPROVAL_TTL_MS,
+    agent: 'machine-agent',
+    actor: 'machine-actor',
+  });
+  return { guard, clock };
+}
+
 const SCENARIOS: readonly ScenarioDef[] = [
   {
     id: 'email-approval',
@@ -286,9 +304,16 @@ const SCENARIOS: readonly ScenarioDef[] = [
     operations: ['call-note', 'approve', 'deny', 'execute', 'execute-changed', 'mutate-catalog'],
     create: createNoteRuntime,
   },
+  {
+    id: 'state-binding',
+    description:
+      'Confirmation action note.save approved while bound to state digest state-a. Every length-4 sequence over call-state, approve, deny, execute-state, execute-state-changed, tick-expiry (all prefixes checked). A stale execute (state-b) must be refused with APPR_STATE_CHANGED, invoke no handler, and leave the approval approved.',
+    operations: ['call-state', 'approve', 'deny', 'execute-state', 'execute-state-changed', 'tick-expiry'],
+    create: createStateRuntime,
+  },
 ];
 
-type BrokenMode = 'execute-blocked-runs-handler' | 'double-invocation';
+type BrokenMode = 'execute-blocked-runs-handler' | 'double-invocation' | 'state-changed-runs-handler';
 
 function wrapBrokenGuard(real: Guard, mode: BrokenMode): Guard {
   const stored = new Map<string, GuardParams>();
@@ -325,6 +350,9 @@ function wrapBrokenGuard(real: Guard, mode: BrokenMode): Guard {
       if (mode === 'double-invocation' && outcome.status === 'success' && storedParams !== undefined) {
         await handler(normalizeParams(storedParams));
       }
+      if (mode === 'state-changed-runs-handler' && outcome.status === 'blocked' && outcome.errorCode === 'APPR_STATE_CHANGED' && storedParams !== undefined) {
+        await handler(normalizeParams(storedParams));
+      }
       return outcome;
     },
     callWithApproval: (actionId, params, handler, approver, context) =>
@@ -359,7 +387,8 @@ async function runStep(
   const clockBefore = clock.now;
   const approvalMeta = targetId !== undefined ? state.approvals.get(targetId) : undefined;
   const isCall = op.startsWith('call-');
-  const isExecute = op === 'execute' || op === 'execute-changed' || op === 'execute-fail';
+  const isExecute =
+    op === 'execute' || op === 'execute-changed' || op === 'execute-fail' || op === 'execute-state' || op === 'execute-state-changed';
   const isHandlerOp = isCall || isExecute;
 
   let handlerAction: string | undefined;
@@ -389,6 +418,11 @@ async function runStep(
       callParams = NOTE_PARAMS;
       callOutcome = await guard.call('note.save', NOTE_PARAMS, handler(false));
       break;
+    case 'call-state':
+      handlerAction = 'note.save';
+      callParams = NOTE_PARAMS;
+      callOutcome = await guard.call('note.save', NOTE_PARAMS, handler(false), { stateDigest: 'state-a' });
+      break;
     case 'approve':
       guard.approve(targetId ?? 'apr-missing', 'alice');
       break;
@@ -403,6 +437,12 @@ async function runStep(
       execOutcome = await guard.execute(targetId ?? 'apr-missing', handler(false), changed);
       break;
     }
+    case 'execute-state':
+      execOutcome = await guard.execute(targetId ?? 'apr-missing', handler(false), undefined, { stateDigest: 'state-a' });
+      break;
+    case 'execute-state-changed':
+      execOutcome = await guard.execute(targetId ?? 'apr-missing', handler(false), undefined, { stateDigest: 'state-b' });
+      break;
     case 'execute-fail':
       execOutcome = await guard.execute(targetId ?? 'apr-missing', handler(true));
       break;
@@ -548,6 +588,26 @@ async function runStep(
   }
   record('replayed-execute-refused', replayOk, replayDetail, ctxBase);
 
+  // 6b. state-binding-prevents-stale-execute
+  let stateBindOk = true;
+  let stateBindDetail = 'not a stale-state execute of an approved, unexpired request';
+  if (
+    op === 'execute-state-changed' &&
+    targetId !== undefined &&
+    viewBefore?.status === 'approved' &&
+    clockBefore < viewBefore.expiresAt &&
+    viewBefore.stateDigest !== undefined
+  ) {
+    stateBindOk =
+      execOutcome !== undefined &&
+      execOutcome.status === 'blocked' &&
+      execOutcome.errorCode === 'APPR_STATE_CHANGED' &&
+      delta === 0 &&
+      viewAfter?.status === viewBefore.status;
+    stateBindDetail = `outcome=${execOutcome?.status ?? 'none'} code=${execOutcome?.status === 'blocked' ? (execOutcome.errorCode ?? '') : ''}, approval ${viewBefore.status} -> ${viewAfter?.status ?? 'none'}, handler invocations=${delta}`;
+  }
+  record('state-binding-prevents-stale-execute', stateBindOk, stateBindDetail, ctxBase);
+
   // 7. audit-chain-verifies-after-every-step
   const auditVerdict = guard.verifyAudit();
   record(
@@ -601,6 +661,7 @@ async function runStep(
       if (code === 'ESTOP_ACTIVE' && approvedBefore) coverage.estopRecheckBlocked += 1;
       if (code === 'SEC_SEQUENCE_BLOCKED' && approvedBefore) coverage.sequenceRecheckBlocked += 1;
       if (code === 'SEC_REDLINE_BLOCKED' && approvedBefore) coverage.redlineRecheckBlocked += 1;
+      if (code === 'APPR_STATE_CHANGED' && approvedBefore) coverage.stateChangedRefused += 1;
     }
   }
 }
@@ -788,7 +849,7 @@ export async function verifyApprovalStateMachine(): Promise<ApprovalStateMachine
     operations: controlAlphabet,
     create: createEmailRuntime,
   };
-  const controls: Array<{ id: string; description: string; mode: BrokenMode }> = [
+  const controls: Array<{ id: string; description: string; mode: BrokenMode; scenario?: ScenarioDef }> = [
     {
       id: 'broken-refused-execute-runs-handler',
       description: 'A blocked execute still invokes the handler with the stored parameters (refusal bypass).',
@@ -799,12 +860,24 @@ export async function verifyApprovalStateMachine(): Promise<ApprovalStateMachine
       description: 'A successful execute invokes the handler a second time (double execution).',
       mode: 'double-invocation',
     },
+    {
+      id: 'broken-state-changed-runs-handler',
+      description: 'A stale-state execute blocked with APPR_STATE_CHANGED still invokes the handler with the stored parameters.',
+      mode: 'state-changed-runs-handler',
+      scenario: {
+        id: 'state-control',
+        description: 'Reduced state-binding alphabet (call-state, approve, execute-state, execute-state-changed) used only for the state negative control.',
+        operations: ['call-state', 'approve', 'execute-state', 'execute-state-changed'],
+        create: createStateRuntime,
+      },
+    },
   ];
   const negativeControls: ApprovalMachineNegativeControl[] = [];
   for (const control of controls) {
+    const scenario = control.scenario ?? controlScenario;
     const result = await enumerateScenario(
-      controlScenario,
-      controlAlphabet,
+      scenario,
+      scenario.operations,
       MACHINE_SEQUENCE_LENGTH,
       (guard) => wrapBrokenGuard(guard, control.mode),
       true,

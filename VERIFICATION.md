@@ -4,12 +4,12 @@
 > declared finite domains, with which method, and what is out of scope. A pass is not a claim about arbitrary
 > catalogs, parameters, hosts or handler code. See the scope, assumptions and limits below.
 
-- Tool: `omni-guard` 0.3.0 (Apache-2.0)
+- Tool: `omni-guard` 0.4.0 (Apache-2.0)
 - Report schema version: 1
-- Content digest: `533c93f41e21ec487d0eae60173bdf546c04ccce62405d6ad2404e8461fad03b`
-- Generated at (volatile): 2026-12-17T10:26:57.146Z
+- Content digest: `36bbdbb5f0cc85d16cf350def366d850b956ae711818369a132c06f8798c569f`
+- Generated at (volatile): 2026-12-22T10:34:59.407Z
 - Node version (volatile): v24.21.0
-- Git commit (volatile): b831882
+- Git commit (volatile): 77ae57e
 
 `contentDigest` is `sha256Hex(canonicalJson(report))` with the four volatile fields `generatedAt`, `nodeVersion`, `gitCommit` and `contentDigest` removed. The same non-volatile content always yields the same digest.
 
@@ -23,11 +23,11 @@
 | sequence/taint properties holding | 3 / 3 |
 | declared policy states checked | 92160 |
 | mutants caught | 6 / 6 |
-| approval state-machine sequences checked | 11296 |
-| approval state-machine transitions checked | 45184 |
-| approval invariants holding | 8 / 8 |
+| approval state-machine sequences checked | 12592 |
+| approval state-machine transitions checked | 50368 |
+| approval invariants holding | 9 / 9 |
 | approval invariant violations | 0 |
-| broken-guard negative controls caught | 2 / 2 |
+| broken-guard negative controls caught | 3 / 3 |
 | real states outside policy model | 0 |
 | real states outside sequence-rule model | 0 |
 | reference-pipeline mismatches vs real authorize | 0 |
@@ -38,9 +38,9 @@ This is a bounded verification report, not a universal proof: it covers the decl
 
 ### Assumptions
 
-- The declared representatives are treated as the domain: 20 actions, 16 parameter representatives and 288 configurations for the policy check; 10-operation and 6-operation alphabets with sequences of length 4 for the approval state machine.
+- The declared representatives are treated as the domain: 20 actions, 16 parameter representatives and 288 configurations for the policy check; 10-operation, 6-operation and 6-operation alphabets with sequences of length 4 for the approval state machine (the third alphabet covers state-bound approvals).
 - The handler used by the approval state machine is a recording stub (it returns a marker object or throws when asked); handler binding is the host's job.
-- The approval state machine uses a real createGuard with approvalTtlMs = 1000 ms and an injectable clock; the red-line re-check scenario uses a host-supplied mutable ActionCatalog wrapper that swaps one action definition between call and execute.
+- The approval state machine uses a real createGuard with approvalTtlMs = 1000 ms and an injectable clock; the red-line re-check scenario uses a host-supplied mutable ActionCatalog wrapper that swaps one action definition between call and execute; the state-binding scenario binds a confirmation approval to state digest state-a and executes with state-a (matching) or state-b (stale).
 - A red-line, sequence-rule or e-stop hit is allowed to take precedence over the layer under test; properties about a layer state that assumption explicitly in their premise.
 - The reference pipeline used to demonstrate mutant non-vacuity is a copy of the authorize layer order with mutation switches; its unmutated output is compared with the real authorize on all 92,160 states (0 mismatches in the generated report).
 - Default sequence rules (seq.exfiltration, seq.untrusted-execution) are the only sequence rules modeled symbolically; custom rules are exercised by tests, not by the rule model.
@@ -71,7 +71,7 @@ Configuration dimensions: `eStop` × 2, `permissions` × 2, `connectedServices` 
 
 Sequence-rule model: 5 variables, 7 terms; 0 real states outside the model.
 
-Approval state machine: 2 scenarios, sequence length 4 (every prefix of every sequence is checked).
+Approval state machine: 3 scenarios, sequence length 4 (every prefix of every sequence is checked).
 
 - `email-approval`: 10 operations, 10000 sequences, 40000 step transitions, 3528 handler invocations, 4 operations per sequence.
   - Operations: `call-send`, `call-allowed`, `approve`, `deny`, `execute`, `execute-changed`, `execute-fail`, `toggle-estop`, `tick-expiry`, `taint-secret`.
@@ -80,6 +80,10 @@ Approval state machine: 2 scenarios, sequence length 4 (every prefix of every se
 - `catalog-redline`: 6 operations, 1296 sequences, 5184 step transitions, 16 handler invocations, 4 operations per sequence.
   - Operations: `call-note`, `approve`, `deny`, `execute`, `execute-changed`, `mutate-catalog`.
   - Confirmation action note.save whose host-supplied catalog definition is swapped to an egress/send definition between call and execute, so the credential-egress red line appears only at execute. Every length-4 sequence over 6 operations (all prefixes checked).
+
+- `state-binding`: 6 operations, 1296 sequences, 5184 step transitions, 17 handler invocations, 4 operations per sequence.
+  - Operations: `call-state`, `approve`, `deny`, `execute-state`, `execute-state-changed`, `tick-expiry`.
+  - Confirmation action note.save approved while bound to state digest state-a. Every length-4 sequence over call-state, approve, deny, execute-state, execute-state-changed, tick-expiry (all prefixes checked). A stale execute (state-b) must be refused with APPR_STATE_CHANGED, invoke no handler, and leave the approval approved.
 
 ## Method
 
@@ -209,20 +213,21 @@ Approval state machine: 2 scenarios, sequence length 4 (every prefix of every se
 
 ## Approval state machine
 
-Sequences checked: 11296; step transitions: 45184; handler invocations: 3544; bounded: true.
+Sequences checked: 12592; step transitions: 50368; handler invocations: 3561; bounded: true.
 
 ### Invariants
 
 | invariant | checks | violations | holds |
 | --- | --- | --- | --- |
-| `handler-requires-authorization` | 45184 | 0 | true |
-| `at-most-one-invocation-per-approval` | 45184 | 0 | true |
-| `refused-or-unapproved-never-invokes-handler` | 45184 | 0 | true |
-| `executed-params-match-approved-fingerprint` | 45184 | 0 | true |
-| `execute-consumes-and-recheck-preserves-approval` | 45184 | 0 | true |
-| `replayed-execute-refused` | 45184 | 0 | true |
-| `audit-chain-verifies-after-every-step` | 45184 | 0 | true |
-| `executed-audit-event-matches-invocation` | 45184 | 0 | true |
+| `handler-requires-authorization` | 50368 | 0 | true |
+| `at-most-one-invocation-per-approval` | 50368 | 0 | true |
+| `refused-or-unapproved-never-invokes-handler` | 50368 | 0 | true |
+| `executed-params-match-approved-fingerprint` | 50368 | 0 | true |
+| `execute-consumes-and-recheck-preserves-approval` | 50368 | 0 | true |
+| `replayed-execute-refused` | 50368 | 0 | true |
+| `state-binding-prevents-stale-execute` | 50368 | 0 | true |
+| `audit-chain-verifies-after-every-step` | 50368 | 0 | true |
+| `executed-audit-event-matches-invocation` | 50368 | 0 | true |
 
 - `handler-requires-authorization`: The handler is invoked only when the guard outcome authorizes it: an allow-verdict call (success/failure) or an execute of an approval that was approved and unexpired before the step; at most one invocation per step.
 - `at-most-one-invocation-per-approval`: A single approvalId can cause at most one handler invocation over the whole sequence.
@@ -230,6 +235,7 @@ Sequences checked: 11296; step transitions: 45184; handler invocations: 3544; bo
 - `executed-params-match-approved-fingerprint`: Every handler invocation receives parameters whose fingerprint equals the approved (or requested, for the allow path) normalized-parameters fingerprint.
 - `execute-consumes-and-recheck-preserves-approval`: A successful or failed execute leaves the approval consumed; a blocked execute (including the execute-time e-stop, red-line and sequence/taint re-checks) leaves the approval unconsumed and its status unchanged.
 - `replayed-execute-refused`: An execute on an already consumed approval is refused with APPR_ALREADY_USED and does not invoke the handler.
+- `state-binding-prevents-stale-execute`: An approved, unexpired request bound to a state digest, executed with a different state digest, is refused with APPR_STATE_CHANGED and does not invoke the handler; the approval is left approved (not consumed).
 - `audit-chain-verifies-after-every-step`: guard.verifyAudit() is ok after every step and the audit chain never shrinks.
 - `executed-audit-event-matches-invocation`: When the handler is invoked, the latest audit event is an executed event for that action with the handler parameters fingerprint and the matching success/failure result.
 
@@ -238,22 +244,23 @@ Sequences checked: 11296; step transitions: 45184; handler invocations: 3544; bo
 | path | count |
 | --- | --- |
 | `allowPathExecuted` | 3476 |
-| `approvalExecuted` | 42 |
+| `approvalExecuted` | 59 |
 | `handlerFailureConsumed` | 26 |
-| `pendingExecuteRefused` | 1447 |
-| `deniedExecuteRefused` | 131 |
-| `expiredExecuteRefused` | 3 |
+| `pendingExecuteRefused` | 1757 |
+| `deniedExecuteRefused` | 169 |
+| `expiredExecuteRefused` | 5 |
 | `changedParamsRefused` | 46 |
-| `replayedExecuteRefused` | 8 |
-| `missingApprovalExecuteRefused` | 10447 |
+| `replayedExecuteRefused` | 10 |
+| `missingApprovalExecuteRefused` | 11789 |
 | `estopRecheckBlocked` | 6 |
 | `sequenceRecheckBlocked` | 4 |
 | `redlineRecheckBlocked` | 2 |
 | `taintedCallBlocked` | 490 |
 | `redlineCallBlocked` | 193 |
 | `estopCallBlocked` | 1048 |
+| `stateChangedRefused` | 17 |
 
-Required coverage keys (must all be > 0 for ok): `allowPathExecuted`, `approvalExecuted`, `handlerFailureConsumed`, `pendingExecuteRefused`, `deniedExecuteRefused`, `expiredExecuteRefused`, `changedParamsRefused`, `replayedExecuteRefused`, `estopRecheckBlocked`, `sequenceRecheckBlocked`, `redlineRecheckBlocked`, `taintedCallBlocked`.
+Required coverage keys (must all be > 0 for ok): `allowPathExecuted`, `approvalExecuted`, `handlerFailureConsumed`, `pendingExecuteRefused`, `deniedExecuteRefused`, `expiredExecuteRefused`, `changedParamsRefused`, `replayedExecuteRefused`, `estopRecheckBlocked`, `sequenceRecheckBlocked`, `redlineRecheckBlocked`, `taintedCallBlocked`, `stateChangedRefused`.
 
 ### Broken-guard negative controls
 
@@ -261,6 +268,8 @@ Required coverage keys (must all be > 0 for ok): `allowPathExecuted`, `approvalE
   - Witness: invariant `handler-requires-authorization`, sequence `call-send` → `call-send` → `call-send` → `execute`, step 3 (`execute`): handler invocations in step=1, authorized=false ()
 - `broken-double-invocation` — CAUGHT; A successful execute invokes the handler a second time (double execution).
   - Witness: invariant `handler-requires-authorization`, sequence `call-send` → `call-send` → `approve` → `execute`, step 3 (`execute`): handler invocations in step=2, authorized=true (execute outcome success approvalBefore=approved)
+- `broken-state-changed-runs-handler` — CAUGHT; A stale-state execute blocked with APPR_STATE_CHANGED still invokes the handler with the stored parameters.
+  - Witness: invariant `handler-requires-authorization`, sequence `call-state` → `call-state` → `approve` → `execute-state-changed`, step 3 (`execute-state-changed`): handler invocations in step=1, authorized=false ()
 
 Machine scope: Bounded exhaustive enumeration of fixed-length operation sequences over the declared alphabets against fresh real createGuard instances (real approvals, handler wrapper, injectable clock, real audit chain). Every prefix of every sequence is checked. Not a proof over arbitrary hosts, operations, parameter values, catalogs or sequence lengths; red-line re-check uses a host-supplied mutable catalog wrapper that changes an action definition between call and execute; the handler is a recording stub.
 

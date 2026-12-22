@@ -8,3 +8,6 @@ coverage/
 # security scan output / toolchain
 security/out/
 security/.tools/
+
+# local compiled output for vendoring/verification
+_dist/

@@ -19,14 +19,14 @@ const PACKAGE = JSON.parse(readFileSync(`${REPO_ROOT}package.json`, 'utf8')) as 
 
 test('committed verification report: schema, version, summary, properties and contentDigest', () => {
   // Version consistency: package.json, the version constant and the report agree.
-  assert.equal(PACKAGE.version, '0.3.0');
-  assert.equal(OMNI_GUARD_VERSION, '0.3.0');
+  assert.equal(PACKAGE.version, '0.4.0');
+  assert.equal(OMNI_GUARD_VERSION, '0.4.0');
   assert.equal(REPORT_SCHEMA_VERSION, 1);
   assert.equal(COMMITTED.reportSchemaVersion, 1);
   assert.equal(COMMITTED.kind, 'bounded-verification-report');
   assert.equal(COMMITTED.title, 'omni-guard bounded verification report');
   assert.equal(COMMITTED.tool.name, 'omni-guard');
-  assert.equal(COMMITTED.tool.version, '0.3.0');
+  assert.equal(COMMITTED.tool.version, '0.4.0');
   assert.equal(COMMITTED.tool.license, 'Apache-2.0');
   assert.match(COMMITTED.contentDigest, /^[0-9a-f]{64}$/);
 
@@ -47,13 +47,13 @@ test('committed verification report: schema, version, summary, properties and co
     mutantsCaught: 6,
     sequencePropertiesTotal: 3,
     sequencePropertiesHolding: 3,
-    approvalSequencesChecked: 11_296,
-    approvalTransitionsChecked: 45_184,
-    approvalInvariantsTotal: 8,
-    approvalInvariantsHolding: 8,
+    approvalSequencesChecked: 12_592,
+    approvalTransitionsChecked: 50_368,
+    approvalInvariantsTotal: 9,
+    approvalInvariantsHolding: 9,
     approvalViolations: 0,
-    approvalNegativeControlsTotal: 2,
-    approvalNegativeControlsCaught: 2,
+    approvalNegativeControlsTotal: 3,
+    approvalNegativeControlsCaught: 3,
     realStatesOutsidePolicyModel: 0,
     realStatesOutsideRuleModel: 0,
     referencePolicyMismatches: 0,
@@ -66,7 +66,7 @@ test('committed verification report: schema, version, summary, properties and co
   assert.equal(COMMITTED.domain.policy.states, 92_160);
   assert.deepEqual(COMMITTED.domain.sequenceRuleModel, { variables: 5, terms: 7, statesOutsideModel: 0 });
   assert.equal(COMMITTED.domain.approvalStateMachine.sequenceLength, 4);
-  assert.equal(COMMITTED.domain.approvalStateMachine.scenarios.length, 2);
+  assert.equal(COMMITTED.domain.approvalStateMachine.scenarios.length, 3);
   assert.deepEqual(
     COMMITTED.domain.approvalStateMachine.scenarios.map((scenario) => ({
       id: scenario.id,
@@ -77,6 +77,7 @@ test('committed verification report: schema, version, summary, properties and co
     [
       { id: 'email-approval', operations: 10, sequences: 10_000, transitions: 40_000 },
       { id: 'catalog-redline', operations: 6, sequences: 1_296, transitions: 5_184 },
+      { id: 'state-binding', operations: 6, sequences: 1_296, transitions: 5_184 },
     ],
   );
   assert.equal(COMMITTED.policy.checkedStates, 92_160);
@@ -124,19 +125,19 @@ test('committed verification report: schema, version, summary, properties and co
     assert.equal(typeof mutant.witness.config, 'string');
   }
 
-  // Approval state machine: 8 invariants each checked after every transition; broken guards caught.
+  // Approval state machine: 9 invariants each checked after every transition; broken guards caught.
   const machine = COMMITTED.approvalStateMachine;
   assert.equal(machine.ok, true);
-  assert.equal(machine.sequencesChecked, 11_296);
-  assert.equal(machine.transitionsChecked, 45_184);
-  assert.equal(machine.invariants.length, 8);
+  assert.equal(machine.sequencesChecked, 12_592);
+  assert.equal(machine.transitionsChecked, 50_368);
+  assert.equal(machine.invariants.length, 9);
   for (const invariant of machine.invariants) {
     assert.equal(invariant.holds, true, invariant.id);
     assert.equal(invariant.violations, 0, invariant.id);
-    assert.equal(invariant.checks, 45_184, invariant.id);
+    assert.equal(invariant.checks, 50_368, invariant.id);
   }
   assert.deepEqual(machine.violations, []);
-  assert.equal(machine.negativeControls.length, 2);
+  assert.equal(machine.negativeControls.length, 3);
   for (const control of machine.negativeControls) {
     assert.equal(control.caught, true, control.id);
     assert.ok(control.witness !== undefined, control.id);
@@ -180,7 +181,7 @@ test('committed verification report: schema, version, summary, properties and co
   assert.ok(COMMITTED_MARKDOWN_TEXT.includes(COMMITTED.contentDigest));
   assert.ok(COMMITTED_MARKDOWN_TEXT.includes('## Approval state machine'));
   assert.ok(COMMITTED_MARKDOWN_TEXT.includes('| policy properties holding | 11 / 11 |'));
-  assert.ok(COMMITTED_MARKDOWN_TEXT.includes('| approval state-machine sequences checked | 11296 |'));
+  assert.ok(COMMITTED_MARKDOWN_TEXT.includes('| approval state-machine sequences checked | 12592 |'));
   assert.ok(COMMITTED_MARKDOWN_TEXT.includes('| mutants caught | 6 / 6 |'));
   assert.ok(COMMITTED_MARKDOWN_TEXT.includes(`- Generated at (volatile): ${COMMITTED.generatedAt}`));
 });
