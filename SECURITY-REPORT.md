@@ -16,7 +16,7 @@
 
 ## 发现与处置
 
-- gitleaks 初次 1 条命中：`test/redlines.test.ts` 里故意构造的 `?token=abcdef123456` 测试输入；已加 `.gitleaks.toml` 精确允许该测试文件；复扫 0 条。
+- gitleaks 初次 1 条命中：`test/redlines.test.ts` 里故意构造的 secret-shaped query token 测试输入；已加 `.gitleaks.toml` 精确允许该测试文件；复扫 0 条。报告正文不再重复该字面量（历史提交中仍含测试串，由 `.gitleaks.toml` 的精确规则覆盖）。
 - semgrep 0 / trivy 0。没有 lockfile，OSV 找不到包源（exit 128）；npm 依赖审计覆盖有限（不声称依赖干净）。
 
 ## 覆盖范围与限制

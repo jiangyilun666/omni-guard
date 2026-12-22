@@ -6,5 +6,9 @@
 useDefault = true
 
 [allowlist]
-description = "Secret-shaped test inputs for the redline engine"
+description = "Secret-shaped test inputs for the redline engine (reviewed test fixtures only; never real secrets)"
 paths = ['''test/redlines.test.ts''']
+# The same reviewed test token was quoted in SECURITY-REPORT.md in an earlier
+# commit; allow only that exact reviewed literal (not the report path in general).
+regexes = ['''abcdef123456''']
+regexTarget = "line"
