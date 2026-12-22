@@ -1,7 +1,7 @@
 # omni-guard — behavioural specification (v0.3)
 
-Normative contract for omni-guard 0.3.0. The shipped implementation and the
-assertions in `test/*.test.ts` define 0.3.0 behaviour; if this file and the code
+Normative contract for omni-guard 0.4.0. The shipped implementation and the
+assertions in `test/*.test.ts` define 0.4.0 behaviour; if this file and the code
 disagree, treat it as a bug and open an issue. Sections marked **informative**
 are not part of the contract. Sections 1–14 describe the 0.1.0 base and remain
 normative except where updated inline (policy order, audit fields); §15–§17 add
@@ -1040,3 +1040,11 @@ returns the content; `generateVerificationReport({ format? })` (async) returns
 - **Honesty:** the report and its Markdown call this a **bounded verification
   report, not a universal proof**, and list assumptions, out-of-scope areas
   and limits. A pass is not a third-party audit.
+
+## 20. State-bound approvals (0.4.0)
+
+`GuardContext.stateDigest` is an optional opaque resource-state commitment (non-empty string, trimmed, at most 256 characters). On `call` / `callWithApproval`, a valid non-blank commitment is stored on the approval record and appears in `ApprovalView.stateDigest` and the approval-required outcome. On `execute`, the same commitment must be present and equal; a missing or different commitment is refused with `APPR_STATE_CHANGED` (reason `reason.approvalStateChanged`), no handler runs, and the approval remains approved. A malformed commitment (wrong type or >256 chars) is refused fail-closed at `call` and `execute` with `GUARD_INVALID_STATE_DIGEST` (reason `reason.invalidStateDigest`). An approval created without a commitment is not bound by state. The guard does not interpret or verify the commitment; the host must source it from the real resource. Nothing else in policy order changes. `execute` checks state after e-stop/status/expiry and before parameter matching and policy re-evaluation. The approval state machine `state-binding` scenario is the bounded verification of this rule.
+
+## 21. MCP stdio server (0.4.0)
+
+`bin/omni-guard-mcp.mjs --config <file>` runs a newline-delimited JSON-RPC 2.0 MCP stdio server. `--config` is a JSON object accepted as the subset of `GuardOptions` with `actions`, `permissions`, `connectedServices`, `egressEnabled`, `allowedRoots`, `rules`, `eStop`, and `sequence`. Supported methods: `initialize`, `notifications/initialized`, `notifications/cancelled`, `ping`, `tools/list`, `tools/call`. Tools: `guard_evaluate` (pure decision; no handler, approval, or audit) and `guard_verify` (bounded verification attestation read from the checked-in report). The server never executes a tool and never approves a request; transport authentication is out of scope. JSON-RPC notifications receive no response; unknown methods return -32601; malformed JSON returns -32700.

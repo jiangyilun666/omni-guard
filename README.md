@@ -9,8 +9,9 @@
 
 - **Zero runtime dependencies** · TypeScript source · Apache-2.0
 - **Runs natively on Node ≥ 22.18 / 24** (built-in TypeScript type stripping) — no build step, no bundler, no `node_modules`
-- **75 test cases** via `node --test`; bounded policy + approval state-machine verification via `npm run formal`; publishable bounded verification report (`VERIFICATION.md`, `verification-report.json`) via `npm run formal:report`
-- **Preview (`0.3.x`) — unaudited.** Extracted/adapted from Omni and its `omni-trust` kernel; early API, review it against your threat model. See [Honest scope & limits](#honest-scope--limits).
+- **84 test cases** via `node --test`; bounded policy + approval state-machine verification via `npm run formal`; publishable bounded verification report (`VERIFICATION.md`, `verification-report.json`) via `npm run formal:report`
+- **State-bound approvals (0.4.0)** · **MCP stdio server (0.4.0)** exposing `guard_evaluate` and `guard_verify` (zero dependencies)
+- **Preview (`0.4.x`) — unaudited.** Extracted/adapted from Omni and its `omni-trust` kernel; early API, review it against your threat model. See [Honest scope & limits](#honest-scope--limits).
 
 ---
 
@@ -319,6 +320,43 @@ An approval request is created when `call` reaches `confirm` or `approve`. It ho
 
 `callWithApproval` wraps the whole flow; `getApproval(approvalId)` returns a parameter-free view (status, preview, fingerprint, approver, timestamps) for your UI.
 
+## Resource-state binding (TOCTOU v2, 0.4.0)
+
+An approval can also be bound to the **state of the resource it is about**, not only to the payload:
+
+```ts
+const first = await guard.call('file.write', { path: 'reports/q3.md', content }, handler,
+  { stateDigest: sha256Hex(fileBytes) });        // host-supplied opaque commitment
+guard.approve(first.approvalId, 'alice');
+const result = await guard.execute(first.approvalId, handler, undefined,
+  { stateDigest: sha256Hex(currentFileBytes) }); // must equal the bound commitment
+```
+
+- `GuardContext.stateDigest` is an **opaque host commitment** (e.g. sha256 of the file/row/version the human saw). The guard records it on the request (`ApprovalView.stateDigest`) and requires the same value at execute.
+- A different or missing commitment is refused with **`APPR_STATE_CHANGED`** before any handler runs; the approval is left approved (not consumed), so the host can seek a fresh approval.
+- A malformed commitment (non-string, >256 chars) fails closed with **`GUARD_INVALID_STATE_DIGEST`** at `call` and `execute`.
+- **What it does not do:** the guard cannot know whether the digest reflects the real resource; computing and sourcing it is the host's job. It binds a host-supplied commitment, not a filesystem/DB snapshot. This is the same trust boundary as the parameter fingerprint, applied to time.
+- The approval state machine has a dedicated bounded scenario and invariant for this (`state-binding`, 1,296 sequences; see `VERIFICATION.md`).
+
+## MCP server (0.4.0)
+
+`bin/omni-guard-mcp.mjs` is a zero-dependency, newline-delimited JSON-RPC **MCP stdio server** over the same guard kernel:
+
+```bash
+node bin/omni-guard-mcp.mjs --config guard-config.json
+# guard-config.json is the JSON subset of createGuard options:
+# { "actions": [...], "allowedRoots": [...], "egressEnabled": true, "permissions": [...], ... }
+```
+
+It exposes two read-only tools:
+
+| tool | what it does |
+| --- | --- |
+| `guard_evaluate` | `{ action, params }` → the pure **decision** (verdict, errorCode, redline/sequence, fingerprint). No handler runs, no approval is created, no audit is written. |
+| `guard_verify` | returns the **bounded verification attestation**: report `contentDigest`, `bounded`/`overallOk`, property/mutant/invariant counts, scope statement. This is the pinned artifact other MCP layers (e.g. TrustGate) bind into their evidence. |
+
+The server is deliberately not an executor or approver: host tools and human approvals stay on the host side. It is the protocol-level way to expose the same deny-by-default decision that `npm run formal` checks. (MCP `initialize`, `tools/list`, `tools/call` and JSON-RPC notifications are supported.)
+
 ## Audit
 
 Every ticket-changing step is appended to an in-memory, append-only hash chain; events are masked **before** they are written.
@@ -449,12 +487,13 @@ Everything is exported from the package root (`src/index.ts`).
 | `fingerprint`, `canonicalJson`, `sha256Hex`, `sha256Bytes`, `utf8Bytes`, `toHex`, `shortHash` | dependency-free SHA-256 / canonical JSON (`hash.ts`) |
 | `normalizePath`, `isInside`, `guardPath` | lexical path normalisation and containment (`paths.ts`) |
 | `parseToolArguments`, `guardTool`, `createToolDispatcher` | adapters for existing tool loops (`adapters.ts`) |
+| `startMcpServer`, `handleMcpMessage`, `createMcpGuard`, `parseMcpConfig`, `MCP_TOOLS` | MCP stdio server; `guard_evaluate` + `guard_verify` (`mcp.ts`, `bin/omni-guard-mcp.mjs`) |
 | `GuardError`, `GuardConfigError` | configuration/programming errors (`code`, plus `issues` on config errors) |
 | Types and constants | `ActionDef`, `ActionCatalog`, `Decision`, `ActionPreview`, `ApprovalView`, `GuardAuditEvent`, `GuardOptions`, `Guard`, `CallOutcome`, `ResolvedOutcome`, `ToolCall`, `AutoApprovalRule`, `ActionType`, `RiskLevel`, `Reversibility`, `Verdict`, `GuardContext`, …; `ACTION_TYPES`, `RISK_LEVELS`, `REVERSIBILITIES`, `VERDICTS`, `AUDIT_EVENT_TYPES`, `AUDIT_RESULTS`, `DEFAULT_APPROVAL_TTL_MS` |
 
 Error codes, reason keys and status values are enumerated in [`SPEC.md` §13](SPEC.md#13-error-status-and-reason-vocabulary); policy order is [`SPEC.md` §4](SPEC.md#4-policy-pipeline).
 
-## Bounded verification & report (0.3.0)
+## Bounded verification & report (0.4.0)
 
 ```bash
 npm run formal                              # = node src/formal.ts — JSON summary (policy + approval state machine), exit 1 if not ok
@@ -476,10 +515,10 @@ Committed at the repository root: **[`VERIFICATION.md`](VERIFICATION.md)** (huma
 - **What a pass means — and does not.** It means the listed properties hold across these representatives and the real code paths they exercise. It is **bounded model checking over a declared finite abstraction, not a general SMT proof**: it does not quantify over arbitrary catalogs, action ids, parameter shapes, rule sets or handler code; it does not cover hosts that bypass the guard, handlers that invoke tools directly, obfuscated parameters, or red-line regex evasion.
 
 **Approval state machine (real `createGuard`)**
-- `verifyApprovalStateMachine()` exhaustively replays **11,296 sequences of length 4** (10^4 over `email-approval`: call-send, call-allowed, approve, deny, execute, execute-changed, execute-fail, toggle-estop, tick-expiry, taint-secret; 6^4 over `catalog-redline`: call-note, approve, deny, execute, execute-changed, mutate-catalog) = **45,184 step transitions** against fresh real guards with a recording handler, an injectable clock, and a real audit chain. Every prefix of every sequence is checked, so all shorter sequences are covered.
-- **Eight invariants**, each checked after every transition (45,184 checks each, 0 violations): handler invoked only when authorized (allow verdict or an approved unexpired execution); at most one invocation per approvalId; refused/pending/denied/expired/changed-params/replayed/policy-blocked execute and non-handler operations never invoke the handler; handler parameters fingerprint equals the approved/requested fingerprint; execute consumes the approval on success **and** failure, while a blocked execute (e-stop, red-line or sequence re-check) leaves it unconsumed; replayed execute is refused with `APPR_ALREADY_USED`; audit chain verifies after every step and never shrinks; the executed audit event matches the invocation.
-- **Coverage** (non-vacuity): all required paths are exercised — allow-path executions (3,476), approved executions (42), handler failures consumed (26), pending/denied/expired/changed-params/replayed execute refusals (1,447 / 131 / 3 / 46 / 8), missing-approval refusals (10,447), execute-time e-stop / sequence / red-line re-check blocks (6 / 4 / 2), and blocked calls (tainted 490, red-line 193, e-stop 1,048). The red-line re-check uses a host-supplied mutable `ActionCatalog` wrapper that changes one action definition between call and execute; the handler is a recording stub.
-- **Negative controls:** two deliberately broken guard wrappers (a refused execute that still runs the handler; a successful execute that runs the handler twice) are run over a reduced alphabet and must be caught with an invariant witness — both are.
+- `verifyApprovalStateMachine()` exhaustively replays **12,592 sequences of length 4** over three declared alphabets: `email-approval` (10 operations, 10,000 sequences); `catalog-redline` (6 operations, 1,296 sequences; mutable catalog swaps the action definition between call and execute); and **`state-binding`** (6 operations, 1,296 sequences; a confirmation approval is bound to state `state-a` and executed with `state-a` or stale `state-b`). Every prefix is checked.
+- **Nine invariants**, each checked after every transition (50,368 checks each, 0 violations): the eight 0.3.0 invariants plus **`state-binding-prevents-stale-execute`** — an approved, unexpired request bound to a state digest, executed with a different digest, is refused with `APPR_STATE_CHANGED`, invokes no handler, and leaves the approval approved.
+- **Coverage** (non-vacuity): allow-path executions (3,476), approved executions (59), handler failures consumed (26), pending/denied/expired/changed-params/replayed/missing-approval refusals (1,757 / 169 / 5 / 46 / 10 / 11,789), execute-time e-stop/sequence/red-line refusals (6 / 4 / 2), stale-state refusals (17), tainted calls blocked (490), red-line calls blocked (193), e-stop calls blocked (1,048). All required coverage keys are non-zero.
+- **Negative controls:** three deliberately broken guard wrappers (a refused execute that still runs the handler; a successful execute that runs the handler twice; a stale-state execute refused with `APPR_STATE_CHANGED` that still runs the handler) are run over reduced alphabets and must be caught with an invariant witness — all three are.
 - **What a pass means — and does not.** The state machine is checked over the declared operation alphabets and sequence length 4 against real guards; it is not a proof over arbitrary hosts, operations, TTLs, catalogs or handler implementations.
 
 **Report format.** The JSON report records tool version, report schema version, declared domain, method, property statements/predicates/results, the mutant table with concrete witnesses, the approval state-machine results, assumptions, out-of-scope items, limits, reproduction commands, and environment. `generatedAt`, `nodeVersion` and `gitCommit` are **volatile**. `contentDigest = sha256Hex(canonicalJson(report without { generatedAt, nodeVersion, gitCommit, contentDigest }))`. `npm run formal:report` writes both files at the repo root; the freshness test compares regenerated non-volatile content (with the committed volatile values) to the committed JSON, Markdown and digest.
@@ -510,7 +549,9 @@ Committed at the repository root: **[`VERIFICATION.md`](VERIFICATION.md)** (huma
 
 - **In-process guard, not a sandbox.** It cannot contain a hostile process running as the same user, and it cannot stop code that calls your handlers directly instead of going through the guard. Pair it with OS-level isolation for untrusted code.
 - **Approvals are only trusted if the host's approve path is authentic.** `approve`/`deny`/`execute` are ordinary in-process functions; anyone who can call them can bypass policy. `approver` is a label, not an authenticated identity. Never expose `approve`/`execute` to the model or an untrusted caller.
-- **What an approval binds — and what it does not.** It binds the action id, the frozen parameter snapshot (by fingerprint) and expiry. It does **not** bind the handler implementation, the approver's real identity, or state outside the parameters.
+- **What an approval binds — and what it does not.** It binds the action id, the frozen parameter snapshot (by fingerprint), optional host-supplied `stateDigest` and expiry. The digest is opaque: the guard does not verify that it reflects the real file/row/version; that is the host's job. It does **not** bind the handler implementation or the approver's real identity.
+- **The MCP server is not an executor.** `guard_evaluate` is pure and `guard_verify` returns a pinned attestation; the server never runs a tool, creates an approval or writes audit. MCP transport/auth is the client's concern; the default server has no authentication.
+- **Unchanged limit:** state outside the parameters.
 - **Deny by default ≠ hard-block by default.** An unknown action falls through to explicit approval (high risk, irreversible, egress, destructive); it is hard-blocked only by red lines, the permission/connection layers, disabled egress or the e-stop. If you want unknown tools blocked outright, add a permission list or a red line.
 - **The audit chain is tamper-evident, not tamper-proof.** It is not signed, MACed, encrypted or anchored outside the process. Editing, deleting or reordering the middle of a chain breaks verification, but anyone who can rewrite the whole chain can recompute a fresh valid one, and dropping events from the tail (or starting from an attacker-chosen prefix) cannot be detected without an external anchor. `createGuard({ audit })` only accepts a chain that verifies from seq 1.
 - **Masking is best-effort.** It catches credential-looking keys and known credential shapes; a secret under an innocent key and in an unrecognised format is not detected. The handler's return value is passed through verbatim and never written to audit; handler error messages are returned bounded/redacted for known shapes but are not written to audit. Do not pass credentials as tool parameters.
@@ -558,7 +599,7 @@ Siblings: **[Omni](https://github.com/jiangyilun666/omni)** — self-hosted trus
 node --test
 ```
 
-75 test cases, zero dependencies, no network:
+84 test cases, zero dependencies, no network:
 
 - `test/hash.test.ts` — canonical JSON, SHA-256 against `node:crypto`, fingerprint stability/sensitivity.
 - `test/catalog.test.ts` — definitions, service derivation, unknown fallback, normalization/validation, example catalog.
@@ -571,7 +612,9 @@ node --test
 - `test/sequence.test.ts` — tracker matching (exact vs substring), bounded memory/eviction, source labels, result propagation across transforms, declassify/`propagateResults`, custom rules and `appliesTo` AND semantics, default `seq.exfiltration` / `seq.untrusted-execution`, policy precedence, `evaluate` purity, approval re-check at `execute`, config validation.
 - `test/evidence.test.ts` — vector A and `computeEvidenceId` validation, 0.1.0-compatible event hashing vs `evidenceId` hashing, append-time cleaning, allow-path `fingerprint` + `evidenceId` on executed events, blocked/approval/executed/refusal event storage, legacy chain continuation.
 - `test/formal.test.ts` — solver domain reasoning and finite-domain witnesses/unsat/budget, plus the bounded verifier: exact domain sizes, all eleven properties (including the three default sequence-rule properties), the sequence-rule model refinement, mutant witnesses, refinement, reference-policy equivalence, `{ mutants: false }`, the `isCliEntry` fallback (`import.meta.main` absent), and a subprocess check that `node src/formal.ts` prints the JSON summary (now including the approval state machine) while importing `formal.ts` does not run the CLI.
-- `test/approval-machine.test.ts` — bounded approval state-machine exploration over the real `createGuard`: exact sequence/transition counts, all eight invariants (each checked after every transition), exercise coverage for pending/denied/expired/changed-params/replayed/e-stop/sequence/red-line paths, and both broken-guard negative controls with witnesses.
+- `test/state-binding.test.ts` — TOCTOU v2: state-bound approval flow, changed/missing/invalid state refusals, approval preservation on refusal, retry, unbound approvals, caller-object mutation isolation.
+- `test/mcp.test.ts` — MCP message handling and a real stdio server process: initialize, tools/list, `guard_evaluate` allow/approve/block, `guard_verify` attestation matching `verification-report.json`.
+- `test/approval-machine.test.ts` — bounded approval state-machine exploration over the real `createGuard`: exact sequence/transition counts (12,592 / 50,368), all nine invariants (each checked after every transition), exercise coverage for pending/denied/expired/changed-params/replayed/e-stop/sequence/red-line/stale-state paths, and three broken-guard negative controls with witnesses.
 - `test/report.test.ts` — committed verification report schema/version/summary/properties/mutants/machine assertions; `contentDigest` excludes only the volatile fields and changes with any non-volatile edit; regenerating with the committed volatile values reproduces both `verification-report.json` and `VERIFICATION.md` exactly (freshness against drift).
 
 `npm run formal` (or `node src/formal.ts`) runs the bounded verifier and prints its JSON summary.

@@ -1,3 +1,11 @@
+## 0.4.0 — 2026-12-22 (preview)
+
+- **State-bound approvals (TOCTOU v2)**: optional `GuardContext.stateDigest` binds an approval to a host-supplied resource-state commitment; `execute` refuses a stale/missing commitment with `APPR_STATE_CHANGED` without running the handler and without consuming the approval. Malformed commitments fail closed with `GUARD_INVALID_STATE_DIGEST`. New `test/state-binding.test.ts` (7 tests).
+- **MCP stdio server**: `bin/omni-guard-mcp.mjs --config <guard-config.json>` exposes `guard_evaluate` (pure decision) and `guard_verify` (bounded verification attestation). Zero dependencies; JSON-RPC 2.0 over newline-delimited stdio. New `test/mcp.test.ts` (2 tests, including a real server process). Package `bin`/`exports`/`files` updated.
+- **Formal expansion**: approval state machine now has a third scenario `state-binding` (6 operations, 1,296 sequences), a new invariant `state-binding-prevents-stale-execute`, coverage `stateChangedRefused`, and a third negative control. Totals: **12,592 sequences / 50,368 transitions / 9 invariants / 3 negative controls** (policy verification unchanged: 92,160 states, 11/11 properties, 6/6 mutants). `VERIFICATION.md` / `verification-report.json` regenerated; new content digest `36bbdbb5f0cc85d16cf350def366d850b956ae711818369a132c06f8798c569f`.
+- Tests: 75 → **84**; version `0.4.0`; README / README.zh-CN / SPEC updated. `verification-report.json` and `VERIFICATION.md` are bounded verification artifacts, not a universal proof; preview, unaudited.
+- Verification at a glance: `node --test` → 84 pass; `npm run formal` → policy 11/11 + sequence 3/3 + approval 9/9, ok true.
+
 # Changelog
 
 All notable changes to omni-guard. Versions are **preview** releases; the API

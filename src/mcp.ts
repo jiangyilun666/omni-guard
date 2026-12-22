@@ -68,7 +68,7 @@ function readAttestation(): VerificationAttestation {
     format: 'omni-guard.attestation/v1',
     version: OMNI_GUARD_VERSION,
     contentDigest: String(report.contentDigest ?? ''),
-    bounded: report.bounded === true,
+    bounded: (s.bounded as boolean) === true,
     overallOk: s.ok === true,
     checkedStates: Number(s.policyStatesChecked ?? 0),
     policyProperties: { total: Number(s.policyPropertiesTotal ?? 0), holding: Number(s.policyPropertiesHolding ?? 0) },
