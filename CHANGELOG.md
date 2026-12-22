@@ -1,3 +1,9 @@
+## 0.5.0 — 2026-12-22 (preview)
+
+- **Tag / session taint**: optional `ActionDef.tags`, `SequenceAppliesTo.tags` (any-of), `TaintTracker.setSessionLabels()`/`sessionLabels()`; `match()` returns session labels ∪ value labels (bounded to 64, cleaned; clear with `[]`). Enables hosts (TrustGate 0.4.0) to have label-based tag taint re-evaluated by the same ordered guard sequence engine without handler values.
+- **Tests**: 84 → **88** (`test/session-taint.test.ts`). `npm run formal:report` regenerated; report contentDigest **b62ab9d25846cf0c07a38f89d915a22b96b21bd902425073059c478f8d45e992**. Policy/approval formal results unchanged (92,160 / 11/11 / 6/6; 12,592 / 50,368 / 9/9 / 3/3).
+- Scope note: session labels and custom tag rules are test-covered, **not** modeled symbolically; default-rule formal scope unchanged. Preview, unaudited.
+
 ## 0.4.0 — 2026-12-22 (preview)
 
 - **State-bound approvals (TOCTOU v2)**: optional `GuardContext.stateDigest` binds an approval to a host-supplied resource-state commitment; `execute` refuses a stale/missing commitment with `APPR_STATE_CHANGED` without running the handler and without consuming the approval. Malformed commitments fail closed with `GUARD_INVALID_STATE_DIGEST`. New `test/state-binding.test.ts` (7 tests).

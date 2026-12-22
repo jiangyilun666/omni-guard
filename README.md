@@ -9,9 +9,10 @@
 
 - **Zero runtime dependencies** · TypeScript source · Apache-2.0
 - **Runs natively on Node ≥ 22.18 / 24** (built-in TypeScript type stripping) — no build step, no bundler, no `node_modules`
-- **84 test cases** via `node --test`; bounded policy + approval state-machine verification via `npm run formal`; publishable bounded verification report (`VERIFICATION.md`, `verification-report.json`) via `npm run formal:report`
+- **88 test cases** via `node --test`; bounded policy + approval state-machine verification via `npm run formal`; publishable bounded verification report (`VERIFICATION.md`, `verification-report.json`) via `npm run formal:report`
 - **State-bound approvals (0.4.0)** · **MCP stdio server (0.4.0)** exposing `guard_evaluate` and `guard_verify` (zero dependencies)
-- **Preview (`0.4.x`) — unaudited.** Extracted/adapted from Omni and its `omni-trust` kernel; early API, review it against your threat model. See [Honest scope & limits](#honest-scope--limits).
+- **Tag/session taint (0.5.0)**: optional `ActionDef.tags` + `SequenceAppliesTo.tags` + `TaintTracker.setSessionLabels()` so a host (e.g. TrustGate) can set call-independent tag taints that the same sequence engine re-evaluates
+- **Preview (`0.5.x`) — unaudited.** Extracted/adapted from Omni and its `omni-trust` kernel; early API, review it against your threat model. See [Honest scope & limits](#honest-scope--limits).
 
 ---
 
@@ -357,6 +358,17 @@ It exposes two read-only tools:
 
 The server is deliberately not an executor or approver: host tools and human approvals stay on the host side. It is the protocol-level way to expose the same deny-by-default decision that `npm run formal` checks. (MCP `initialize`, `tools/list`, `tools/call` and JSON-RPC notifications are supported.)
 
+## Tag / session taint (0.5.0)
+
+The sequence layer already remembered **values** returned by handlers. 0.5.0 adds a second, explicit input for hosts whose taint is **label-based** rather than value-based (for example TrustGate's per-session tool tags):
+
+- `ActionDef.tags?: string[]` — optional host tags on a catalog action (normalized, deduplicated, frozen; `ResolvedActionDef.tags`).
+- `SequenceAppliesTo.tags?: string[]` — the rule applies when **any** of these tags is present on the resolved action (`sequenceApplies`).
+- `TaintTracker.setSessionLabels(labels)` / `sessionLabels()` — replace the call-independent session labels (up to 64, cleaned); `match(value)` returns the sorted union of session labels and labels of matched tracked values. `setSessionLabels([])` clears them. Session labels are not remembered values (`size()` counts values only).
+- A rule with `labels: ['pii_read']` and `appliesTo: { tags: ['egress'] }` therefore blocks an egress action while the host has session label `pii_read`, with no handler values needed; the host can set/clear the session labels before each `evaluate`/`call`.
+
+This is an **additional explicit host taint input**, not an inference engine: the guard does not extract tags from handler data, does not merge TrustGate's tag model into its value tracker, and session labels are not covered by the symbolic rule model (tests cover them; `VERIFICATION.md` states the scope). Custom tag rules are evaluated by the same ordered `evaluateSequenceHit` path and cannot be lifted by connection/egress/permission/rule/risk; e-stop and red lines still run first.
+
 ## Audit
 
 Every ticket-changing step is appended to an in-memory, append-only hash chain; events are masked **before** they are written.
@@ -493,7 +505,7 @@ Everything is exported from the package root (`src/index.ts`).
 
 Error codes, reason keys and status values are enumerated in [`SPEC.md` §13](SPEC.md#13-error-status-and-reason-vocabulary); policy order is [`SPEC.md` §4](SPEC.md#4-policy-pipeline).
 
-## Bounded verification & report (0.4.0)
+## Bounded verification & report (0.5.0)
 
 ```bash
 npm run formal                              # = node src/formal.ts — JSON summary (policy + approval state machine), exit 1 if not ok
@@ -561,7 +573,7 @@ Committed at the repository root: **[`VERIFICATION.md`](VERIFICATION.md)** (huma
 - **Red lines and rules are heuristics, not proofs.** The dangerous-shell patterns can be evaded by obfuscation; the payment red line blocks all payment-ish actions by design; path containment is lexical only (no symlink/junction/URL decoding) and only inspects top-level `path`/`paths` parameters; rules are static allowlists with no runtime conditions. Your catalog's risk declarations are only as good as you make them.
 - **Taint/sequence is heuristic, value-based taint — not a dataflow proof.** Only scalar string leaves of handler results are remembered (length 4..`maxValueLength`, truncated; at most 128 leaves / depth 8 scanned; only the first 4096 characters of a parameter string are scanned; at most `maxValuesPerLabel` values per label and 64 labels). Transforming, encoding, hashing, splitting or lengthening a value, or returning it as a non-string, drops or hides the taint; lookalike data can be flagged (false positives); and only the guard-observed calls + `markValue` populate it. A missing sequence block is not evidence that exfiltration is impossible. Labels and rules are configuration, not verified security policy.
 - **Evidence ids are content hashes, not signatures or authentication.** `computeEvidenceId` binds an action id, a parameter fingerprint and a supply digest; anyone can recompute it, and `GuardContext.evidenceId` accepts any ≤128-character host string. The guard records the label; whether an evidence id is trustworthy depends on the host, the receipt/signature layer, and where the audit root is anchored.
-- **The verification report is bounded.** `verifyGuardPolicy` / `verifyApprovalStateMachine` / `npm run formal` / `VERIFICATION.md` cover the listed properties over the declared finite domains (20 actions × 16 parameter representatives × 288 configurations = 92,160 policy states; 11,296 operation sequences × 4 steps = 45,184 transitions for the approval state machine) and the real policy helpers/`createGuard` on those states. This is **bounded model checking, not a general SMT proof or a universal proof**: it does not cover arbitrary catalogs, rule sets, sequence-rule configurations (only the default rules are modeled symbolically), shapes, hosts, handler code, concurrency or regex evasion. The policy mutant checks use a reference pipeline whose unmutated behaviour is compared with the real `authorize` on the same domain; the state machine uses a recording handler and, for the red-line re-check, a host-supplied mutable catalog wrapper. Passing demonstrates non-vacuity and agreement inside the declared bounds, not that the bounds are exhaustive. `generatedAt`, `nodeVersion` and `gitCommit` in the report are volatile and excluded from `contentDigest`; the report freshness test pins everything else.
+- **The verification report is bounded.** `verifyGuardPolicy` / `verifyApprovalStateMachine` / `npm run formal` / `VERIFICATION.md` cover the listed properties over the declared finite domains (20 actions × 16 parameter representatives × 288 configurations = 92,160 policy states; 12,592 operation sequences × 4 steps = 50,368 transitions for the approval state machine; 9 invariants; 3 negative controls) and the real policy helpers/`createGuard` on those states. This is **bounded model checking, not a general SMT proof or a universal proof**: it does not cover arbitrary catalogs, rule sets, sequence-rule configurations (only the default rules are modeled symbolically; custom tag rules and session labels are test-covered, not modeled), shapes, hosts, handler code, concurrency or regex evasion. The policy mutant checks use a reference pipeline whose unmutated behaviour is compared with the real `authorize` on the same domain; the state machine uses a recording handler and, for the red-line re-check, a host-supplied mutable catalog wrapper. Passing demonstrates non-vacuity and agreement inside the declared bounds, not that the bounds are exhaustive. `generatedAt`, `nodeVersion` and `gitCommit` in the report are volatile and excluded from `contentDigest`; the report freshness test pins everything else.
 - **No third-party security audit.** `0.2.x` is a preview; the API and formats may change before 1.0. Report vulnerabilities privately: see [`SECURITY.md`](SECURITY.md).
 - **Packaging caveat.** `exports` points at TypeScript source so the package runs from a checkout on Node ≥ 22.18 without a build. Node's built-in type stripping refuses `.ts` files under `node_modules` (`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`), so a plain `npm install` followed by a bare `import` on Node will not work until a built artifact is published; consume it from a checkout/vendored path, or bundle/transpile it yourself. Handlers receive parameters as `Record<string, unknown>`.
 - **Not affiliated with The Omni Group.** "Omni" is used independently; no trademark claim is made.
@@ -599,7 +611,7 @@ Siblings: **[Omni](https://github.com/jiangyilun666/omni)** — self-hosted trus
 node --test
 ```
 
-84 test cases, zero dependencies, no network:
+88 test cases, zero dependencies, no network:
 
 - `test/hash.test.ts` — canonical JSON, SHA-256 against `node:crypto`, fingerprint stability/sensitivity.
 - `test/catalog.test.ts` — definitions, service derivation, unknown fallback, normalization/validation, example catalog.
@@ -615,6 +627,7 @@ node --test
 - `test/state-binding.test.ts` — TOCTOU v2: state-bound approval flow, changed/missing/invalid state refusals, approval preservation on refusal, retry, unbound approvals, caller-object mutation isolation.
 - `test/mcp.test.ts` — MCP message handling and a real stdio server process: initialize, tools/list, `guard_evaluate` allow/approve/block, `guard_verify` attestation matching `verification-report.json`.
 - `test/approval-machine.test.ts` — bounded approval state-machine exploration over the real `createGuard`: exact sequence/transition counts (12,592 / 50,368), all nine invariants (each checked after every transition), exercise coverage for pending/denied/expired/changed-params/replayed/e-stop/sequence/red-line/stale-state paths, and three broken-guard negative controls with witnesses.
+- `test/session-taint.test.ts` — 0.5.0 tag/session taint: `ActionDef.tags` normalization/validation, `appliesTo.tags` any-of, `TaintTracker.setSessionLabels` matching/bounds/clear, guard sequence blocks egress after a session `pii_read` tag and clears when the host clears.
 - `test/report.test.ts` — committed verification report schema/version/summary/properties/mutants/machine assertions; `contentDigest` excludes only the volatile fields and changes with any non-volatile edit; regenerating with the committed volatile values reproduces both `verification-report.json` and `VERIFICATION.md` exactly (freshness against drift).
 
 `npm run formal` (or `node src/formal.ts`) runs the bounded verifier and prints its JSON summary.

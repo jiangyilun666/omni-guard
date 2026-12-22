@@ -1,7 +1,7 @@
 # omni-guard — behavioural specification (v0.3)
 
-Normative contract for omni-guard 0.4.0. The shipped implementation and the
-assertions in `test/*.test.ts` define 0.4.0 behaviour; if this file and the code
+Normative contract for omni-guard 0.5.0. The shipped implementation and the
+assertions in `test/*.test.ts` define 0.5.0 behaviour; if this file and the code
 disagree, treat it as a bug and open an issue. Sections marked **informative**
 are not part of the contract. Sections 1–14 describe the 0.1.0 base and remain
 normative except where updated inline (policy order, audit fields); §15–§17 add
@@ -1048,3 +1048,9 @@ returns the content; `generateVerificationReport({ format? })` (async) returns
 ## 21. MCP stdio server (0.4.0)
 
 `bin/omni-guard-mcp.mjs --config <file>` runs a newline-delimited JSON-RPC 2.0 MCP stdio server. `--config` is a JSON object accepted as the subset of `GuardOptions` with `actions`, `permissions`, `connectedServices`, `egressEnabled`, `allowedRoots`, `rules`, `eStop`, and `sequence`. Supported methods: `initialize`, `notifications/initialized`, `notifications/cancelled`, `ping`, `tools/list`, `tools/call`. Tools: `guard_evaluate` (pure decision; no handler, approval, or audit) and `guard_verify` (bounded verification attestation read from the checked-in report). The server never executes a tool and never approves a request; transport authentication is out of scope. JSON-RPC notifications receive no response; unknown methods return -32601; malformed JSON returns -32700.
+
+## 22. Tags and session labels (0.5.0)
+
+`ActionDef.tags?: string[]` is an optional list of non-empty host tags; `defineAction` trims, deduplicates and freezes them, and `ResolvedActionDef.tags` is absent when none were declared. `SequenceAppliesTo.tags?: string[]` is an any-of condition: it holds when `(def.tags ?? []).some(tag => appliesTo.tags.includes(tag))`; validation rejects non-arrays / non-strings / empty strings.
+
+`TaintTracker.setSessionLabels(labels)` replaces the call-independent session label set: labels are cleaned (trimmed, non-empty, at most 64 chars each, deduplicated), at most `MAX_SEQUENCE_LABELS` (64) are retained, and `setSessionLabels([])` clears it. `sessionLabels()` returns a sorted copy. `match(value)` returns the sorted union of session labels and labels matched from remembered values; it no longer short-circuits to `[]` when no values are remembered. Session labels are not stored as remembered values (`size()` counts values only). `evaluate`/`authorize` are unchanged in order: session/value labels are input to the sequence layer after red lines and before connection, so a custom tag rule blocks with `SEC_SEQUENCE_BLOCKED` and cannot be lifted by later layers; e-stop and red lines still precede it. The symbolic verification model covers the default value-taint rules only; tag rules and session labels are covered by tests, not by the rule model.

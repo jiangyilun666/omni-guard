@@ -71,6 +71,13 @@ export function defineAction(def: ActionDef): ResolvedActionDef {
   if (def.labelKey !== undefined && (typeof def.labelKey !== 'string' || def.labelKey.trim() === '')) {
     throw invalidAction(id, 'labelKey must be a non-empty string when present');
   }
+  let tags: readonly string[] | undefined;
+  if (def.tags !== undefined) {
+    if (!Array.isArray(def.tags) || def.tags.some((tag) => typeof tag !== 'string' || tag.trim() === '')) {
+      throw invalidAction(id, 'tags must be an array of non-empty strings when present');
+    }
+    tags = Object.freeze([...new Set(def.tags.map((tag) => tag.trim()))]);
+  }
   return Object.freeze({
     id,
     type: def.type as ActionType,
@@ -78,6 +85,7 @@ export function defineAction(def: ActionDef): ResolvedActionDef {
     reversibility: def.reversibility as Reversibility,
     egress: def.type === 'send' ? true : def.egress,
     destructive: def.destructive === true,
+    ...(tags !== undefined ? { tags } : {}),
     labelKey: def.labelKey ?? `action.${id}`,
     service: serviceOf(id),
   });

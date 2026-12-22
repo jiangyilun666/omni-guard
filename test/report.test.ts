@@ -19,14 +19,14 @@ const PACKAGE = JSON.parse(readFileSync(`${REPO_ROOT}package.json`, 'utf8')) as 
 
 test('committed verification report: schema, version, summary, properties and contentDigest', () => {
   // Version consistency: package.json, the version constant and the report agree.
-  assert.equal(PACKAGE.version, '0.4.0');
-  assert.equal(OMNI_GUARD_VERSION, '0.4.0');
+  assert.equal(PACKAGE.version, '0.5.0');
+  assert.equal(OMNI_GUARD_VERSION, '0.5.0');
   assert.equal(REPORT_SCHEMA_VERSION, 1);
   assert.equal(COMMITTED.reportSchemaVersion, 1);
   assert.equal(COMMITTED.kind, 'bounded-verification-report');
   assert.equal(COMMITTED.title, 'omni-guard bounded verification report');
   assert.equal(COMMITTED.tool.name, 'omni-guard');
-  assert.equal(COMMITTED.tool.version, '0.4.0');
+  assert.equal(COMMITTED.tool.version, '0.5.0');
   assert.equal(COMMITTED.tool.license, 'Apache-2.0');
   assert.match(COMMITTED.contentDigest, /^[0-9a-f]{64}$/);
 

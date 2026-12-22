@@ -19,6 +19,7 @@
 - gitleaks 初次 1 条命中：`test/redlines.test.ts` 里故意构造的 secret-shaped query token 测试输入；已加 `.gitleaks.toml` 精确允许该测试文件；复扫 0 条。报告正文不再重复该字面量（历史提交中仍含测试串，由 `.gitleaks.toml` 的精确规则覆盖）。
 - semgrep 0 / trivy 0。没有 lockfile，OSV 找不到包源（exit 128）；npm 依赖审计覆盖有限（不声称依赖干净）。
 
+- **0.5.0 深挖（2026-12-22）**：tag/session taint（`ActionDef.tags`、`SequenceAppliesTo.tags`、`TaintTracker.setSessionLabels`/`sessionLabels`；`match` 返回 session∪value；上限 64 可清空），让 TrustGate 的 tag taint 由同一 guard sequence 引擎重算；88 tests；报告 contentDigest 更新为 `b62ab9d2…`；policy/approval 形式化结果不变。**自定义 tag 规则与 session labels 只由测试覆盖、不在符号模型中**（VERIFICATION.md 已写明）。
 - **0.4.0 深挖（2026-12-22）**：新增资源状态绑定审批（TOCTOU v2：`GuardContext.stateDigest`；过期/缺失 → `APPR_STATE_CHANGED`，非法 → `GUARD_INVALID_STATE_DIGEST`）；新增零依赖 MCP stdio server（`bin/omni-guard-mcp.mjs`，暴露 `guard_evaluate` 与 `guard_verify`）；审批状态机形式化扩展到 **3 场景 / 12,592 sequences / 50,368 transitions / 9 invariants / 3 negative controls**（原 11,296 / 8 / 2），新增 `state-binding` 场景与 `state-binding-prevents-stale-execute` 不变量；84 tests；报告 contentDigest 更新为 `36bbdbb5…`。**范围仍是有限域上的有界验证，不是通用证明**；0.4.0 仍是 preview、未经第三方审计。
 - 2026-12-22 复扫：semgrep 0、gitleaks **0**（修复了 2026-12-22 发现的历史误报：报告正文引用测试 token 导致 1 条 generic-api-key；已从正文移除，`.gitleaks.toml` 只对审阅过的测试字面量加精确 allowlist，历史中的测试串由该规则覆盖）、trivy 0、OSV N/A（无 lockfile，exit 128）。
 

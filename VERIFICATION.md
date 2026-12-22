@@ -4,12 +4,12 @@
 > declared finite domains, with which method, and what is out of scope. A pass is not a claim about arbitrary
 > catalogs, parameters, hosts or handler code. See the scope, assumptions and limits below.
 
-- Tool: `omni-guard` 0.4.0 (Apache-2.0)
+- Tool: `omni-guard` 0.5.0 (Apache-2.0)
 - Report schema version: 1
-- Content digest: `36bbdbb5f0cc85d16cf350def366d850b956ae711818369a132c06f8798c569f`
-- Generated at (volatile): 2026-12-22T10:34:59.407Z
+- Content digest: `b62ab9d25846cf0c07a38f89d915a22b96b21bd902425073059c478f8d45e992`
+- Generated at (volatile): 2026-12-22T11:52:44.306Z
 - Node version (volatile): v24.21.0
-- Git commit (volatile): 77ae57e
+- Git commit (volatile): 6c86bdf
 
 `contentDigest` is `sha256Hex(canonicalJson(report))` with the four volatile fields `generatedAt`, `nodeVersion`, `gitCommit` and `contentDigest` removed. The same non-volatile content always yields the same digest.
 
@@ -43,7 +43,7 @@ This is a bounded verification report, not a universal proof: it covers the decl
 - The approval state machine uses a real createGuard with approvalTtlMs = 1000 ms and an injectable clock; the red-line re-check scenario uses a host-supplied mutable ActionCatalog wrapper that swaps one action definition between call and execute; the state-binding scenario binds a confirmation approval to state digest state-a and executes with state-a (matching) or state-b (stale).
 - A red-line, sequence-rule or e-stop hit is allowed to take precedence over the layer under test; properties about a layer state that assumption explicitly in their premise.
 - The reference pipeline used to demonstrate mutant non-vacuity is a copy of the authorize layer order with mutation switches; its unmutated output is compared with the real authorize on all 92,160 states (0 mismatches in the generated report).
-- Default sequence rules (seq.exfiltration, seq.untrusted-execution) are the only sequence rules modeled symbolically; custom rules are exercised by tests, not by the rule model.
+- Default sequence rules (seq.exfiltration, seq.untrusted-execution) are the only sequence rules modeled symbolically; custom rules, session labels (TaintTracker.setSessionLabels) and tag-based rule conditions (appliesTo.tags) are exercised by tests, not by the rule model.
 
 ### Out of scope
 

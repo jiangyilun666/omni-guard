@@ -60,6 +60,8 @@ export interface SequenceAppliesTo {
   egress?: boolean;
   destructive?: boolean;
   riskLevels?: readonly RiskLevel[];
+  /** Any of these host tags on the resolved action makes the condition hold (0.5.0). */
+  tags?: readonly string[];
 }
 
 /** One sequence rule: any matched label in `labels` + `appliesTo` ⇒ block. */
@@ -121,8 +123,20 @@ export interface TaintTracker {
   readonly maxValueLength: number;
   /** Remember every scalar string leaf of `value` (length ≥ 4, bounded) under `labels`. */
   markValue(value: unknown, labels: readonly string[], sourceAction?: string): void;
-  /** Labels of tracked values matched by the string leaves of `value` (no mutation, sorted). */
+  /**
+   * Labels matched by `value`: session labels set by the host plus labels of
+   * tracked values found in string leaves (no mutation, sorted). Session labels
+   * are call-independent taints; value labels come from handler results.
+   */
   match(value: unknown): string[];
+  /**
+   * Replace the call-independent session labels (TrustGate's tag taints, 0.5.0).
+   * Bounded to MAX_SEQUENCE_LABELS, cleaned like value labels. Does not change
+   * remembered values. Pass `[]` to clear.
+   */
+  setSessionLabels(labels: readonly string[]): void;
+  /** Copy of the current session labels, sorted. */
+  sessionLabels(): string[];
   /** Configured source labels for an action (exact id, then `service.*`, then `*`). */
   sourceLabels(actionId: string): string[];
   /**
@@ -210,6 +224,14 @@ function validateRules(rules: readonly SequenceRule[]): readonly SequenceRule[] 
           );
         }
       }
+      if (appliesTo.tags !== undefined) {
+        if (!Array.isArray(appliesTo.tags) || appliesTo.tags.some((tag: unknown) => typeof tag !== 'string' || tag.trim() === '')) {
+          throw configError(
+            `sequence.rules[${index}].appliesTo.tags must be an array of non-empty strings`,
+            `sequence.rules[${index}].appliesTo.tags`,
+          );
+        }
+      }
       if (appliesTo.egress !== undefined && typeof appliesTo.egress !== 'boolean') {
         throw configError(`sequence.rules[${index}].appliesTo.egress must be a boolean`, `sequence.rules[${index}].appliesTo.egress`);
       }
@@ -231,6 +253,7 @@ function validateRules(rules: readonly SequenceRule[]): readonly SequenceRule[] 
               ...(appliesTo.egress !== undefined ? { egress: appliesTo.egress } : {}),
               ...(appliesTo.destructive !== undefined ? { destructive: appliesTo.destructive } : {}),
               ...(appliesTo.riskLevels !== undefined ? { riskLevels: [...appliesTo.riskLevels] } : {}),
+              ...(appliesTo.tags !== undefined ? { tags: [...new Set((appliesTo.tags as readonly string[]).map((tag) => tag.trim()))] } : {}),
             },
           }
         : {}),
@@ -251,6 +274,11 @@ export function sequenceApplies(rule: SequenceRule, def: ResolvedActionDef): boo
   if (appliesTo.egress !== undefined && def.egress !== appliesTo.egress) return false;
   if (appliesTo.destructive !== undefined && def.destructive !== appliesTo.destructive) return false;
   if (appliesTo.riskLevels !== undefined && !appliesTo.riskLevels.includes(def.riskLevel)) return false;
+  if (appliesTo.tags !== undefined) {
+    const ruleTags = appliesTo.tags as readonly string[];
+    const actionTags = def.tags ?? [];
+    if (!ruleTags.some((tag) => actionTags.includes(tag))) return false;
+  }
   return true;
 }
 
@@ -347,6 +375,8 @@ export function createTaintTracker(options: SequenceOptions): TaintTracker {
 
   // label -> remembered values, oldest first. Map insertion order is the label order.
   const byLabel = new Map<string, string[]>();
+  // Call-independent session labels (e.g. TrustGate tag taints); bounded.
+  let session = new Set<string>();
 
   const remember = (label: string, rawValue: string): void => {
     if (rawValue.length < SEQUENCE_MIN_VALUE_LENGTH) return;
@@ -382,22 +412,29 @@ export function createTaintTracker(options: SequenceOptions): TaintTracker {
     }
   };
 
+  const setSessionLabels = (labels: readonly string[]): void => {
+    session = new Set(cleanLabels(labels).slice(0, MAX_SEQUENCE_LABELS));
+  };
+
+  const sessionLabels = (): string[] => [...session].sort();
+
   const match = (value: unknown): string[] => {
+    const matched = new Set<string>(session);
     const leaves = stringLeaves(value);
-    if (leaves.length === 0 || byLabel.size === 0) return [];
-    const matched = new Set<string>();
-    for (const rawLeaf of leaves) {
-      const leaf = rawLeaf.length > MAX_SEQUENCE_SCAN_CHARS ? rawLeaf.slice(0, MAX_SEQUENCE_SCAN_CHARS) : rawLeaf;
-      if (leaf.length < SEQUENCE_MIN_VALUE_LENGTH) continue;
-      for (const [label, values] of byLabel) {
-        for (const tracked of values) {
-          if (tracked.length < SEQUENCE_MIN_VALUE_LENGTH) continue;
-          const hit =
-            leaf === tracked ||
-            (tracked.length >= SEQUENCE_SUBSTRING_MIN_LENGTH && leaf.includes(tracked));
-          if (hit) {
-            matched.add(label);
-            break;
+    if (leaves.length > 0 && byLabel.size > 0) {
+      for (const rawLeaf of leaves) {
+        const leaf = rawLeaf.length > MAX_SEQUENCE_SCAN_CHARS ? rawLeaf.slice(0, MAX_SEQUENCE_SCAN_CHARS) : rawLeaf;
+        if (leaf.length < SEQUENCE_MIN_VALUE_LENGTH) continue;
+        for (const [label, values] of byLabel) {
+          for (const tracked of values) {
+            if (tracked.length < SEQUENCE_MIN_VALUE_LENGTH) continue;
+            const hit =
+              leaf === tracked ||
+              (tracked.length >= SEQUENCE_SUBSTRING_MIN_LENGTH && leaf.includes(tracked));
+            if (hit) {
+              matched.add(label);
+              break;
+            }
           }
         }
       }
@@ -440,6 +477,8 @@ export function createTaintTracker(options: SequenceOptions): TaintTracker {
     maxValueLength,
     markValue,
     match,
+    setSessionLabels,
+    sessionLabels,
     sourceLabels,
     recordResult,
     size,

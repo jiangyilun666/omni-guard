@@ -37,6 +37,12 @@ export interface ActionDef {
   egress: boolean;
   /** Destructive even locally. */
   destructive?: boolean;
+  /**
+   * Optional host tags. Sequence rules can require any of them via
+   * `SequenceAppliesTo.tags`; TrustGate derives these from its policy tags so
+   * its tag-taint rules can be re-evaluated by the guard (0.5.0).
+   */
+  tags?: readonly string[];
   /** Optional i18n key; defaults to `action.<id>`. */
   labelKey?: string;
 }
@@ -47,6 +53,8 @@ export interface ResolvedActionDef extends ActionDef {
   service: string;
   destructive: boolean;
   labelKey: string;
+  /** Normalized host tags (absent when none were declared). */
+  tags?: readonly string[];
 }
 
 export interface ActionCatalog {
