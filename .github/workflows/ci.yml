@@ -4,6 +4,8 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: "35 3 * * *"
 permissions:
   contents: read
 jobs:
